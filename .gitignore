@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# PyInstaller 构建产物
+build/
+dist/
+*.spec.bak
+*.manifest
+
+# 运行时数据：含登录 Cookie 与个人作品库，绝不入库
+DouyinDownloader_Data/
+cookie.txt
+*.cookie
+library.json
+library.json.*
+home_cache.json
+column_widths.ini
+webprofile/
+logs/
+*.log
+
+# 下载/临时文件
+*.part
+*.tmp
+*.mp4
+*.jpg
+*.png.orig
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

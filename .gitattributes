@@ -1,0 +1,7 @@
+# 统一行尾：源码 LF，批处理 CRLF
+* text=auto
+*.bat text eol=crlf
+*.png binary
+*.ico binary
+*.icns binary
+*.jpg binary

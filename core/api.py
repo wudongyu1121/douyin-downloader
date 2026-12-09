@@ -1,0 +1,615 @@
+# -*- coding: utf-8 -*-
+"""抖音 Web API 封装：签名请求、视频信息获取、无水印地址提取。"""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+
+import requests
+
+from .config import config
+from .models import ItemType, ParseResult, VideoItem
+from .sign import DouyinSigner, encode_pairs, pick_uifid
+
+logger = logging.getLogger(__name__)
+
+# 默认 UA，与签名模块保持一致（A-Bogus 按 UA 计算）
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+)
+
+_BASE = "https://www.douyin.com"
+_API_BASE = f"{_BASE}/aweme/v1/web"
+
+# 公共查询参数（与真实浏览器请求对齐；版本号 29.1.0 为 post 接口实际版本）
+_COMMON_PARAMS = {
+    "device_platform": "webapp",
+    "aid": "6383",
+    "channel": "channel_pc_web",
+    "update_version_code": "170400",
+    "pc_client_type": "1",
+    "pc_libra_divert": "Windows",
+    "support_h265": "0",
+    "support_dash": "0",
+    "cpu_core_num": "24",
+    "version_code": "290100",
+    "version_name": "29.1.0",
+    "cookie_enabled": "true",
+    "screen_width": "2560",
+    "screen_height": "1080",
+    "browser_language": "zh",
+    "browser_platform": "Win32",
+    "browser_name": "Chrome",
+    "browser_version": "140.0.0.0",
+    "browser_online": "true",
+    "engine_name": "Blink",
+    "engine_version": "140.0.0.0",
+    "os_name": "Windows",
+    "os_version": "10",
+    "device_memory": "8",
+    "platform": "PC",
+    "downlink": "10",
+    "effective_type": "4g",
+    "round_trip_time": "0",
+}
+
+_VIDEO_HOST_KEYS = ("play_addr", "download_addr")
+
+
+def _cookie_dict(cookie: str) -> dict[str, str]:
+    """把 Cookie 字符串解析为字典。"""
+    out: dict[str, str] = {}
+    for part in cookie.split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, _, v = part.partition("=")
+            out[k.strip()] = v.strip()
+    return out
+
+
+class DouyinError(Exception):
+    """抖音接口异常。"""
+
+    def __init__(self, message: str, code: str = "UNKNOWN", detail: str = "") -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.detail = detail
+
+    def __str__(self) -> str:
+        return self.message
+
+
+class DouyinClient:
+    """抖音 Web 客户端。"""
+
+    def __init__(self, cookie: str | None = None, user_agent: str = USER_AGENT) -> None:
+        self.user_agent = user_agent
+        self.cookie = (cookie if cookie is not None else config.load_cookie()).strip()
+        self.session = requests.Session()
+        self.session.headers.update(
+            {
+                "User-Agent": self.user_agent,
+                "Referer": "https://www.douyin.com/",
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                "Origin": "https://www.douyin.com",
+                "Sec-Ch-Ua": '"Chromium";v="140", "Google Chrome";v="140", "Not.A/Brand";v="24"',
+                "Sec-Ch-Ua-Mobile": "?0",
+                "Sec-Ch-Ua-Platform": '"Windows"',
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Site": "same-origin",
+            }
+        )
+        if self.cookie:
+            self.session.headers["Cookie"] = self.cookie
+        self._cookie_map = _cookie_dict(self.cookie or "")
+        self._signer = DouyinSigner(self.user_agent)
+        self._uifid = pick_uifid(self._cookie_map) or ""
+        logger.debug(
+            "DouyinClient 初始化: cookie=%s UA=%s uifid=%s",
+            "有(%d 字符)" % len(self.cookie) if self.cookie else "无",
+            self.user_agent[:60],
+            "有" if self._uifid else "无",
+        )
+
+    # ---------- 基础请求 ----------
+
+    def _get_json(self, path: str, params: dict, timeout: int | None = None) -> dict:
+        """带 A-Bogus + x-secsdk-web-signature 双签名的 GET 请求，返回 JSON。"""
+        merged = dict(_COMMON_PARAMS)
+        merged.update(params)
+        # 参数值统一转字符串（调用方可能传 int）
+        merged = {k: str(v) for k, v in merged.items()}
+        if not self._uifid:
+            raise DouyinError(
+                "缺少 UIFID Cookie，无法生成 x-secsdk-web-signature。请重新扫码登录后重试",
+                code="NO_UIFID",
+            )
+        # verifyFp / fp 与浏览器指纹一致（Cookie 的 s_v_web_id），可选但建议带
+        fp = self._cookie_map.get("s_v_web_id", "")
+        if fp:
+            merged["verifyFp"] = fp
+            merged["fp"] = fp
+        # 业务参数 + 公共参数按序生成 a_bogus，再生成 web-signature
+        pairs = list(merged.items())
+        query, _sig, headers = self._signer.sign(pairs, self._uifid)
+        url = f"{_API_BASE}{path}?{query}"
+        req_headers = {"Referer": f"{_BASE}/", "x-secsdk-web-expire": headers["x-secsdk-web-expire"]}
+        logger.debug(
+            "GET %s a_bogus=%s uifid=%s cookie=%s",
+            path,
+            "有" if "a_bogus" in query else "无",
+            "有" if self._uifid else "无",
+            "有" if self.cookie else "无",
+        )
+        try:
+            resp = self.session.get(
+                url,
+                timeout=timeout or config.get("timeout"),
+                headers=req_headers,
+            )
+        except requests.RequestException as exc:
+            logger.warning("请求异常 %s: %s", path, exc)
+            raise DouyinError(f"网络请求失败: {exc}", code="NETWORK") from exc
+
+        logger.debug(
+            "响应 %s -> HTTP %d, len=%d, content_type=%s, 摘要=%s",
+            path,
+            resp.status_code,
+            len(resp.content),
+            resp.headers.get("Content-Type", ""),
+            resp.text[:200].replace("\n", " "),
+        )
+        if resp.status_code != 200:
+            logger.warning(
+                "非 200 响应 %s -> HTTP %d, 前 300 字符: %s",
+                path,
+                resp.status_code,
+                resp.text[:300].replace("\n", " "),
+            )
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            if resp.status_code == 403:
+                if self.cookie:
+                    raise DouyinError(
+                        "接口返回 HTTP 403：已带 Cookie 仍被风控，请稍后重试或重新导入最新 Cookie",
+                        code="FORBIDDEN",
+                    ) from exc
+                raise DouyinError(
+                    "接口返回 HTTP 403：未登录被风控拦截。请点击顶部「扫码登录」完成登录后重试",
+                    code="FORBIDDEN_NEED_COOKIE",
+                ) from exc
+            raise DouyinError(
+                f"接口返回非 JSON（HTTP {resp.status_code}），可能被风控拦截",
+                code="BAD_RESPONSE",
+            ) from exc
+
+        status = data.get("status_code", 0)
+        if status != 0:
+            msg = data.get("status_msg") or data.get("status_code") or str(status)
+            if isinstance(msg, (dict, list)):
+                msg = str(msg)
+            if status in (2001, 2002) or "verify" in str(data.get("verify")) or "captcha" in str(data.get("captcha")):
+                raise DouyinError("触发人机验证（验证码），请在设置中导入 Cookie 后重试", code="CAPTCHA", detail=str(data)[:500])
+            raise DouyinError(f"接口返回异常状态: {msg}", code=f"STATUS_{status}", detail=str(data)[:500])
+        return data
+
+    def resolve_short_url(self, url: str) -> str:
+        """解析 v.douyin.com 短链，返回主站 URL（https://www.douyin.com/...）。
+
+        - 短链正常跳转到 www.iesdouyin.com/share/...（抖音官方分享落地页）：
+          归一化为主站路径后返回（如 /share/user/x  -> /user/x）。
+        - 若最终仍停留在 v.douyin.com 短链域名：说明跳转阶段被拦截（无 Cookie /
+          风控），抛 SHORT_URL_BLOCKED。
+        """
+        logger.debug("短链解析开始: %s  cookie=%s", url, "有" if self.cookie else "无")
+        try:
+            resp = self.session.get(
+                url,
+                allow_redirects=True,
+                timeout=config.get("timeout"),
+                stream=True,
+            )
+            logger.debug(
+                "短链响应: 最终URL=%s  HTTP=%d  redirects=%s",
+                resp.url,
+                resp.status_code,
+                [h.url for h in resp.history] or "无",
+            )
+            resp.close()
+            final = resp.url or url
+        except requests.RequestException as exc:
+            logger.warning("短链请求异常 %s: %s", url, exc)
+            return url
+
+        # 仍停留在短链域名 = 跳转被拦截（无 Cookie / 风控命中）
+        if "v.douyin.com" in final:
+            logger.warning("短链解析被拦截: %s -> %s", url, final)
+            raise DouyinError(
+                "短链解析被拦截（仍停留在短链页面）。请点击顶部「扫码登录」完成登录后重试",
+                code="SHORT_URL_BLOCKED",
+            )
+
+        # iesdouyin.com 是官方分享落地域，把路径归一化为主站格式供后续解析
+        final = final.replace("iesdouyin.com", "douyin.com")
+        for prefix in ("/share/user/", "/share/video/", "/share/note/", "/share/collection/", "/share/mix/"):
+            final = final.replace(prefix, prefix.replace("/share", "", 1))
+        logger.info("短链解析成功: %s -> %s", url, final)
+        return final
+
+    # ---------- 链接解析 ----------
+
+    def parse_link(self, text: str) -> ParseResult:
+        """从文本中提取链接并解析为任务。"""
+        link = self._extract_link(text)
+        if not link:
+            raise DouyinError("未找到有效的抖音链接", code="NO_LINK")
+        if "v.douyin.com" in link or "iesdouyin.com" in link:
+            link = self.resolve_short_url(link)
+        return self._parse_real_url(link)
+
+    @staticmethod
+    def _extract_link(text: str) -> str:
+        match = re.search(r"https?://[^\s\"'<>，。；、]+", text)
+        if not match:
+            return ""
+        return match.group(0).rstrip(").,;!?】]）")
+
+    def _parse_real_url(self, url: str) -> ParseResult:
+        if "/user/" in url:
+            sec_uid = self._extract_id(url, "/user/")
+            if not sec_uid:
+                raise DouyinError("无法从链接中解析用户 ID", code="BAD_LINK")
+            return self.fetch_home(sec_uid)
+        if "/video/" in url:
+            aweme_id = self._extract_id(url, "/video/")
+            if not aweme_id:
+                raise DouyinError("无法从链接中解析视频 ID", code="BAD_LINK")
+            return self.fetch_single(aweme_id)
+        if "/note/" in url:
+            aweme_id = self._extract_id(url, "/note/")
+            if not aweme_id:
+                raise DouyinError("无法从链接中解析图文 ID", code="BAD_LINK")
+            return self.fetch_single(aweme_id)
+        if "/collection/" in url or "/mix/" in url or "mix_id" in url:
+            mix_id = self._extract_id(url, "/collection/") or self._extract_id(url, "/mix/")
+            if not mix_id:
+                raise DouyinError("无法从链接中解析合集 ID", code="BAD_LINK")
+            return self.fetch_mix(mix_id)
+        raise DouyinError(f"暂不支持的链接类型: {url[:80]}", code="UNSUPPORTED")
+
+    @staticmethod
+    def _extract_id(url: str, marker: str) -> str:
+        idx = url.find(marker)
+        if idx < 0:
+            return ""
+        tail = url[idx + len(marker):]
+        return re.split(r"[/?&#]", tail)[0]
+
+    # ---------- 数据获取 ----------
+
+    def fetch_profile_count(self, sec_user_id: str, expect_nickname: str = "") -> int | None:
+        """读取账号当前真实作品总数（aweme_count）。
+
+        走已签名的 /user/profile/other/ 轻量接口。返回 None 表示接口降级/
+        读取失败/账号易主；返回 0 表示账号确实没有公开作品——两者含义不同。
+
+        关键假 0 识别：
+        - user.nickname 为空/纯数字串 → 接口降级
+        - user.nickname 与库中昵称完全无关（如"福宝"返回"W568486058aa"）
+          → sec_uid 已易主或失效，该账号的数据不是目标账号的
+        - aweme_count 字段缺失 → 降级
+        作品被删除后"网端比本地少"是正常现象，绝不能用本地已下载数抬高总数。
+        """
+        try:
+            data = self._get_json("/user/profile/other/", {
+                "sec_user_id": sec_user_id,
+                "publish_video_strategy_type": 2,
+            })
+            if data.get("status_code") != 0:
+                return None
+            user = data.get("user") or {}
+            nickname = (user.get("nickname") or "").strip()
+            # 降级响应：昵称缺失或纯数字串（如 W568486058aa 是随机串，非真昵称）
+            if not nickname or nickname.isdigit():
+                return None
+            # 昵称合理性：与实际昵称差异过大视为账号易主/失效
+            if expect_nickname:
+                expect = (expect_nickname or "").strip()
+                # 允许后缀改名（"舒琳🪐" vs "舒琳🪐(10.17🎂)"）与前缀改名，
+                # 但要求至少有一个 2 字以上的公共片段；纯 1 字不判定。
+                import re
+                def chunks(s: str) -> set[str]:
+                    cleaned = re.sub(r"[^\w\u4e00-\u9fff]", "", s)
+                    return {cleaned[i:i+2] for i in range(len(cleaned) - 1)} or {cleaned}
+                # 占位昵称（"用户_xxxxxxxx"，从没成功解析过的账号）不是真实昵称，
+                # 拿它做易主比对必然"不符"，会把刚收藏的新账号误判成失效账号。
+                placeholder = expect.startswith("用户_")
+                if (expect and not placeholder and expect != nickname
+                        and not (chunks(expect) & chunks(nickname))):
+                    logger.warning(
+                        "作品总数读取：昵称不符（库=%r 网=%r），判定账号易主/失效 %s",
+                        expect, nickname, sec_user_id[:12],
+                    )
+                    return None
+                if placeholder and expect != nickname:
+                    logger.info("作品总数读取：库中昵称是占位名 %r，网端为 %r，按同一账号处理",
+                                expect, nickname)
+            if "aweme_count" not in user:
+                return None
+            return int(user.get("aweme_count") or 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取作品总数失败 %s: %s", sec_user_id[:12], exc)
+            return None
+
+    def fetch_home(self, sec_user_id: str, max_cursor: int = 0, limit: int | None = None, probe_size: bool = True) -> ParseResult:
+        """获取用户主页全部作品（分页拉取）。
+
+        抖音在风控/登录态失效时会返回三种"假成功"响应：
+        - {"status_code":0}（17 字节，既无 aweme_list 也无 has_more）
+        - {"status_code":0,"aweme_list":[],"has_more":1,"not_login_module":{...}}
+        - {"status_code":0,"aweme_list":null,...}
+        旧逻辑把缺失 has_more 的响应当成"没有更多了"，把首页条数（甚至 0）
+        当作作品总数写回账号库。现在统一按降级空页处理：保留上一页游标与
+        has_more，指数退避重试；仍失败则标记 incomplete=True，由调用方保留
+        历史总数，绝不用 0/6 这种截断值覆盖。
+
+        另有一类合法空页：aweme_list 为空但 max_cursor 正常推进、has_more=1，
+        这是作品不可见/已删除时的正常分页，必须继续翻；只有游标卡住或字段
+        缺失才算降级。两类空页分开计数，避免主页只拉到一部分就提前结束。
+        """
+        count = 18
+        result = ParseResult(
+            item_type=ItemType.HOME_POSTS,
+            key=sec_user_id,
+            max_cursor=max_cursor,
+            has_more=True,
+        )
+        # 空页/降级响应重试参数：2s -> 5s -> 10s -> 20s
+        max_empty_retries = 4
+        empty_wait = 2.0
+        empty_backoff = 2.5
+        empty_wait_cap = 20.0
+        empty_retries = 0
+        # 合法空页（有 aweme_list 字段、游标前进、has_more=1）不是风控降级：
+        # 抖音在作品不可见/已删除时会返回空列表但仍推进游标，这种页必须继续翻。
+        # 只在连续空页过多时用较高上限兜底，避免无限翻页。
+        max_soft_empty_pages = 60
+        soft_empty_streak = 0
+        cur_cursor = max_cursor
+
+        # 分页拉全量（首页与后续页用同一套判定，避免首页降级被当成正常结果）
+        while True:
+            cursor_before = cur_cursor
+            data = self._get_json("/aweme/post/", {
+                "sec_user_id": sec_user_id,
+                "max_cursor": cur_cursor,
+                "count": count,
+            })
+            raw_list = data.get("aweme_list")
+            # 字段缺失或显式 null 都是降级响应：没有 aweme_list 不能证明"没有作品"
+            degraded = raw_list is None
+            aweme_list = raw_list or []
+
+            if not result.nickname and aweme_list:
+                result.nickname = (aweme_list[0].get("author") or {}).get("nickname", "")
+
+            # 「需登录」引导：aweme_list 为空但带 not_login_module.guide_login_tip_exist
+            # （典型 504 字节响应）。这不是限流降级——游客态下该账号作品就是不给，
+            # 退避重试再多也只会拿到 17 字节的 {"status_code":0}，白等 40 秒。
+            # 标记 login_required 让上层直接提示"重新扫码登录"。
+            if (not degraded and not aweme_list
+                    and (data.get("not_login_module") or {}).get("guide_login_tip_exist")):
+                result.login_required = True
+                result.has_more = False
+                if result.videos:
+                    result.incomplete = True  # 拉到一半被拦，保留已拉到的
+                logger.warning(
+                    "账号 %s 主页返回「需登录」引导（guide_login_tip_exist=true），"
+                    "当前 Cookie 未登录/已失效，作品不可见", sec_user_id[:12],
+                )
+                break
+
+            if degraded:
+                logger.warning(
+                    "主页响应降级（无 aweme_list），游标=%s，当前已拉 %d 条",
+                    cur_cursor, len(result.videos),
+                )
+            else:
+                # 只有响应完整时才允许更新游标与 has_more；
+                # 降级响应不带这两个字段，覆盖会把游标打回 0 并误判为拉完。
+                if "max_cursor" in data:
+                    result.max_cursor = data.get("max_cursor") or 0
+                if "has_more" in data:
+                    result.has_more = bool(data.get("has_more"))
+                cur_cursor = result.max_cursor
+
+            result.videos.extend(
+                self._to_video_item(v, probe_size=probe_size) for v in aweme_list if v
+            )
+
+            if aweme_list:
+                # 本页有数据：空页计数清零，按常规 0.5s 间隔继续翻页
+                empty_retries = 0
+                soft_empty_streak = 0
+            elif not degraded and not result.has_more:
+                # 完整响应 + 空列表 + has_more=false：接口明确没有更多，正常结束
+                break
+            elif degraded or cur_cursor == cursor_before:
+                # 真降级（无 aweme_list）或空页但游标卡住：退避后重试同一游标。
+                # 只有这一类才计入重试上限，不能把"拉到一半"误判为拉完。
+                empty_retries += 1
+                if empty_retries >= max_empty_retries:
+                    result.incomplete = True
+                    result.has_more = False
+                    logger.warning(
+                        "主页连续 %d 次空响应/降级响应（游标=%s），已达重试上限，"
+                        "标记未拉完（当前 %d 条）",
+                        empty_retries, cur_cursor, len(result.videos),
+                    )
+                    break
+                wait = min(empty_wait * (empty_backoff ** (empty_retries - 1)), empty_wait_cap)
+                logger.info(
+                    "主页空/降级响应（第 %d 次），%.1fs 后重试游标=%s（当前 %d 条）",
+                    empty_retries, wait, cur_cursor, len(result.videos),
+                )
+                time.sleep(wait)
+                continue
+            else:
+                # 合法空页：aweme_list 为空但 max_cursor 正常前进、has_more=1。
+                # 抖音对不可见/已删除作品会这样返回，必须继续翻页；旧逻辑把它
+                # 当成降级，连续 4 页就提前结束，导致主页作品只拉到一部分。
+                soft_empty_streak += 1
+                empty_retries = 0
+                result.soft_empty_pages = soft_empty_streak
+                if soft_empty_streak >= max_soft_empty_pages:
+                    result.incomplete = True
+                    result.has_more = False
+                    logger.warning(
+                        "主页连续 %d 页合法空列表（游标=%s），防止无限翻页提前结束"
+                        "（当前 %d 条）",
+                        soft_empty_streak, cur_cursor, len(result.videos),
+                    )
+                    break
+                logger.debug(
+                    "主页合法空页（第 %d 页），游标推进至 %s，继续翻页（当前 %d 条）",
+                    soft_empty_streak, cur_cursor, len(result.videos),
+                )
+                time.sleep(0.5)
+                continue
+
+            if not result.has_more:
+                break
+            if limit is not None and len(result.videos) >= limit:
+                break
+            time.sleep(0.5)
+        return result
+
+    def fetch_mix(self, mix_id: str) -> ParseResult:
+        """获取合集全部视频。"""
+        count = 20
+        max_cursor = 0
+        params = {"mix_id": mix_id, "max_cursor": max_cursor, "count": count}
+        data = self._get_json("/mix/aweme/", params)
+
+        aweme_list = data.get("aweme_list") or []
+        result = ParseResult(item_type=ItemType.MIX, key=mix_id, max_cursor=data.get("max_cursor", 0), has_more=bool(data.get("has_more")))
+        if aweme_list:
+            result.description = (aweme_list[0].get("mix_info") or {}).get("mix_name", "") or (data.get("mix_info") or {}).get("mix_name", "")
+            if not result.description:
+                result.description = (aweme_list[0].get("author") or {}).get("nickname", "")
+        result.videos = [self._to_video_item(v) for v in aweme_list if v]
+
+        while result.has_more:
+            page_params = {"mix_id": mix_id, "max_cursor": result.max_cursor, "count": count}
+            data = self._get_json("/mix/aweme/", page_params)
+            more = data.get("aweme_list") or []
+            result.videos.extend(self._to_video_item(v) for v in more if v)
+            result.max_cursor = data.get("max_cursor", 0)
+            result.has_more = bool(data.get("has_more"))
+            if not more:
+                break
+            time.sleep(0.5)
+        return result
+
+    def fetch_single(self, aweme_id: str) -> ParseResult:
+        """获取单个视频信息。"""
+        params = {"aweme_id": aweme_id}
+        data = self._get_json("/aweme/detail/", params)
+        aweme = data.get("aweme_detail") or {}
+        if not aweme:
+            # 平台明确给了 filter_detail（如 status_self_see / 已删除）才算真失效；
+            # 否则只是一次坏响应，不能据此把作品永久剔除。
+            filt = data.get("filter_detail") or {}
+            msg = str(filt.get("detail_msg") or "")
+            reason = str(filt.get("filter_reason") or "")
+            # filter_detail 本身带 aweme_id 就已经是"平台过滤"的确证：真实响应长这样
+            # {"aweme_detail":null,"filter_detail":{"aweme_id":"...","filter_reason":""}}
+            # filter_reason 为空只表示平台没给原因，不代表这次请求失败。只认 msg/reason
+            # 有文字会把私密/仅自己可见的作品误判成 BAD_RESPONSE，于是永远下不了、
+            # 也永远不被标记跳过，账号库的「新作品」就一直挂着。
+            if filt.get("aweme_id") or msg or reason:
+                raise DouyinError(
+                    msg or reason or "作品不可观看（私密/仅自己可见）", code="NOT_FOUND"
+                )
+            raise DouyinError("接口未返回作品详情", code="BAD_RESPONSE")
+        result = ParseResult(item_type=ItemType.SINGLE, key=aweme_id)
+        item = self._to_video_item(aweme)
+        result.nickname = item.author
+        result.description = item.title
+        result.videos = [item]
+        return result
+
+    # ---------- 数据转换 ----------
+
+    def _to_video_item(self, aweme: dict, probe_size: bool = True) -> VideoItem:
+        aweme_id = str(aweme.get("aweme_id") or "")
+        desc = (aweme.get("desc") or "").strip() or "无标题"
+        author = (aweme.get("author") or {}).get("nickname", "")
+        url = self._get_play_url(aweme)
+        cover = ""
+        video = aweme.get("video") or {}
+        cover_info = video.get("cover") or {}
+        if cover_info.get("url_list"):
+            cover = cover_info["url_list"][0]
+        duration = int(video.get("duration", 0) or 0) // 1000
+        size = 0
+        if url and probe_size:
+            try:
+                head = self.session.head(url, allow_redirects=True, timeout=15)
+                size = int(head.headers.get("Content-Length", 0) or 0)
+            except Exception:
+                size = 0
+        return VideoItem(
+            aweme_id=aweme_id,
+            title=desc,
+            author=author,
+            url=url,
+            cover_url=cover,
+            create_time=int(aweme.get("create_time", 0) or 0),
+            size=size,
+            duration=duration,
+            # 图文/静态照片配音频：只有 images 非空才明确标记。
+            # url_checked 只在图文时置 True（图文确实没有视频直链）；
+            # 普通视频接口暂时没给直链 ≠ "确认无直链"，必须留给补链流程，
+            # 否则整批新作品会被当成图文过滤掉。
+            is_image_post=bool(aweme.get("images")),
+            url_checked=bool(aweme.get("images")),
+        )
+
+    def _get_play_url(self, aweme: dict) -> str:
+        """提取无水印播放地址：优先 play_addr，回退 download_addr。"""
+        video = aweme.get("video") or {}
+        # 优先取 play_addr
+        for key in ("play_addr", "download_addr"):
+            addr = video.get(key) or {}
+            url_list = addr.get("url_list") or []
+            if not url_list:
+                continue
+            for raw in url_list:
+                url = raw
+                # 无水印：playwm -> play
+                url = url.replace("playwm", "play")
+                # 去掉 url 中的无效符号（部分地址带 \\ 前缀或 \u0026）
+                url = url.replace("\\u0026", "&").replace("\\/", "/")
+                if url.startswith("//"):
+                    url = "https:" + url
+                return url
+        # 备用：bit_rate 里取 play_addr
+        for bit in video.get("bit_rate") or []:
+            addr = bit.get("play_addr") or {}
+            url_list = addr.get("url_list") or []
+            if url_list:
+                return url_list[0].replace("playwm", "play")
+        # 图文：images 无视频
+        return ""
+
+
+client_factory = DouyinClient

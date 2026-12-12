@@ -4,27 +4,58 @@
 from __future__ import annotations
 
 import logging
+import random
 import re
+import string
 import time
 
 import requests
 
 from .config import config
+from .http import BROWSER_UA, BROWSER_VERSION, HttpSession, SEC_CH_UA
 from .models import ItemType, ParseResult, VideoItem
 from .sign import DouyinSigner, encode_pairs, pick_uifid
 
 logger = logging.getLogger(__name__)
 
-# 默认 UA，与签名模块保持一致（A-Bogus 按 UA 计算）
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
-)
+# 默认 UA。必须与 core/http.py 的 impersonate 版本号一致：
+# A-Bogus 按 UA 计算摘要，UA 与 TLS 指纹版本对不上等于自己拆自己的台。
+USER_AGENT = BROWSER_UA
 
 _BASE = "https://www.douyin.com"
 _API_BASE = f"{_BASE}/aweme/v1/web"
 
-# 公共查询参数（与真实浏览器请求对齐；版本号 29.1.0 为 post 接口实际版本）
+# msToken 是网页端由 webmssdk 生成并随 Cookie/查询参数下发的随机串，
+# 格式为 107/128/184 位的 URL-safe base64 字符。2026-12-09 起抖音对
+# /aweme/post/ 强制校验：缺失时返回 HTTP 200 + 空响应体（Content-Length: 0），
+# 表现为"疑似风控"但签名其实完全正常（详情/资料接口同时段可用）。
+_MS_TOKEN_LEN = 107
+_MS_TOKEN_ALPHABET = string.ascii_letters + string.digits + "-_"
+
+
+def gen_ms_token(length: int = _MS_TOKEN_LEN) -> str:
+    """生成一个格式合法的 msToken（服务端只校验格式，不校验来源）。"""
+    return "".join(random.choices(_MS_TOKEN_ALPHABET, k=length))
+
+
+# 进程内复用同一个 msToken，模拟浏览器"一个会话一个 token"的行为：
+# 每个请求都换新串反而更可疑，且会让主页接口的缓存判断失效。
+_MS_TOKEN_TTL = 1800.0
+_ms_token_state: dict[str, float | str] = {"value": "", "ts": 0.0}
+
+
+def current_ms_token() -> str:
+    """取当前会话的 msToken，超过 TTL（30 分钟）后再换一个。"""
+    now = time.time()
+    if not _ms_token_state["value"] or now - float(_ms_token_state["ts"]) > _MS_TOKEN_TTL:
+        _ms_token_state["value"] = gen_ms_token()
+        _ms_token_state["ts"] = now
+        logger.debug("生成新的 msToken（%d 位）", _MS_TOKEN_LEN)
+    return str(_ms_token_state["value"])
+
+# 公共查询参数的保守默认值。屏幕尺寸 / CPU 核数 / 内存 / 语言优先取
+# browser_fp.json（登录窗口用 JS 采集的真实值）：写死的 2560x1080 / 24 核 / 8G
+# 换台机器就与 s_v_web_id 背后的设备画像自相矛盾。
 _COMMON_PARAMS = {
     "device_platform": "webapp",
     "aid": "6383",
@@ -43,7 +74,6 @@ _COMMON_PARAMS = {
     "browser_language": "zh",
     "browser_platform": "Win32",
     "browser_name": "Chrome",
-    "browser_version": "140.0.0.0",
     "browser_online": "true",
     "engine_name": "Blink",
     "engine_version": "140.0.0.0",
@@ -57,6 +87,56 @@ _COMMON_PARAMS = {
 }
 
 _VIDEO_HOST_KEYS = ("play_addr", "download_addr")
+
+# 指纹读盘频率：5 分钟一次，避免每个请求都读 JSON
+_fp_cache: dict = {"ts": 0.0, "fp": {}}
+_FP_TTL = 300.0
+
+
+def browser_fp() -> dict:
+    """登录窗口采集的浏览器指纹（失败时返回空 dict，走默认值）。"""
+    now = time.time()
+    if now - float(_fp_cache.get("ts") or 0.0) > _FP_TTL:
+        try:
+            _fp_cache["fp"] = config.load_browser_fp() or {}
+        except Exception:  # noqa: BLE001
+            _fp_cache["fp"] = {}
+        _fp_cache["ts"] = now
+    return _fp_cache.get("fp") or {}
+
+
+def common_params() -> dict[str, str]:
+    """公共参数 = 默认值 + 真实指纹，全部转字符串。"""
+    p = dict(_COMMON_PARAMS)
+    p["browser_version"] = BROWSER_VERSION
+    fp = browser_fp()
+    screen = fp.get("screen") or {}
+    try:
+        if screen.get("width") and screen.get("height"):
+            p["screen_width"] = str(int(screen["width"]))
+            p["screen_height"] = str(int(screen["height"]))
+        if fp.get("hardwareConcurrency"):
+            p["cpu_core_num"] = str(int(fp["hardwareConcurrency"]))
+        if fp.get("deviceMemory"):
+            p["device_memory"] = str(int(fp["deviceMemory"]))
+    except (TypeError, ValueError):
+        pass
+    lang = str(fp.get("language") or "")
+    if lang:
+        p["browser_language"] = lang.split("-")[0]
+    return {k: str(v) for k, v in p.items()}
+
+
+def browser_info() -> str:
+    """A-Bogus 的浏览器几何串，与 query 里的 screen_width/height 同口径。"""
+    p = common_params()
+    try:
+        w = int(p.get("screen_width") or 1920)
+        h = int(p.get("screen_height") or 1080)
+    except ValueError:
+        w, h = 1920, 1080
+    avail_h = max(h - 40, 600)   # 任务栏高度近似，浏览器 availHeight 的常见值
+    return f"{w}|{avail_h}|{w}|{h}|{w}|{w}|{w}|{h}|Win32"
 
 
 def _cookie_dict(cookie: str) -> dict[str, str]:
@@ -88,43 +168,66 @@ class DouyinClient:
 
     def __init__(self, cookie: str | None = None, user_agent: str = USER_AGENT) -> None:
         self.user_agent = user_agent
-        self.cookie = (cookie if cookie is not None else config.load_cookie()).strip()
-        self.session = requests.Session()
+        self.session = HttpSession(
+            cookie=(cookie if cookie is not None else config.load_cookie()).strip(),
+            timeout=float(config.get("timeout") or 15),
+        )
         self.session.headers.update(
             {
                 "User-Agent": self.user_agent,
+                "Sec-Ch-Ua": SEC_CH_UA,
                 "Referer": "https://www.douyin.com/",
-                "Accept": "application/json, text/plain, */*",
-                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                "Origin": "https://www.douyin.com",
-                "Sec-Ch-Ua": '"Chromium";v="140", "Google Chrome";v="140", "Not.A/Brand";v="24"',
-                "Sec-Ch-Ua-Mobile": "?0",
-                "Sec-Ch-Ua-Platform": '"Windows"',
-                "Sec-Fetch-Dest": "empty",
-                "Sec-Fetch-Mode": "cors",
-                "Sec-Fetch-Site": "same-origin",
             }
         )
-        if self.cookie:
-            self.session.headers["Cookie"] = self.cookie
-        self._cookie_map = _cookie_dict(self.cookie or "")
-        self._signer = DouyinSigner(self.user_agent)
+        # Cookie 全部走 jar：平台会通过 Set-Cookie 轮换 msToken/ttwid，
+        # 手工拼字符串既接不住轮换，顺序也和浏览器不一致。
+        self._cookie_map = self.session.cookie_dict()
+        had_ms_token = bool(self._cookie_map.get("msToken"))
+        self._ms_token = self._cookie_map.get("msToken") or current_ms_token()
+        if not had_ms_token:
+            self.session.set_cookie("msToken", self._ms_token)
+            self._cookie_map["msToken"] = self._ms_token
+        self.cookie = self.session.cookie_header()
+        self._signer = DouyinSigner(self.user_agent, browser_info=browser_info())
         self._uifid = pick_uifid(self._cookie_map) or ""
         logger.debug(
-            "DouyinClient 初始化: cookie=%s UA=%s uifid=%s",
+            "DouyinClient 初始化: backend=%s cookie=%s UA=%s uifid=%s msToken=%s",
+            self.session.backend,
             "有(%d 字符)" % len(self.cookie) if self.cookie else "无",
             self.user_agent[:60],
             "有" if self._uifid else "无",
+            "Cookie 自带" if had_ms_token else "本地生成(107)",
         )
+
+    def _sync_session_cookies(self) -> None:
+        """跟随响应 Set-Cookie 更新会话态。
+
+        真实浏览器里 msToken/ttwid 由服务端轮换，客户端每次都跟着换；我们过去
+        30 分钟死守一个自己生成的串，与浏览器行为不一致。
+        """
+        try:
+            self._cookie_map = self.session.cookie_dict()
+        except Exception:  # noqa: BLE001
+            return
+        new_tok = self._cookie_map.get("msToken") or ""
+        if new_tok and new_tok != self._ms_token:
+            logger.debug("msToken 已由服务端轮换（%d 位）", len(new_tok))
+            self._ms_token = new_tok
+        uifid = pick_uifid(self._cookie_map) or ""
+        if uifid and uifid != self._uifid:
+            logger.debug("uifid 已更新")
+            self._uifid = uifid
+        self.cookie = self.session.cookie_header()
 
     # ---------- 基础请求 ----------
 
     def _get_json(self, path: str, params: dict, timeout: int | None = None) -> dict:
         """带 A-Bogus + x-secsdk-web-signature 双签名的 GET 请求，返回 JSON。"""
-        merged = dict(_COMMON_PARAMS)
-        merged.update(params)
+        merged = common_params()
         # 参数值统一转字符串（调用方可能传 int）
-        merged = {k: str(v) for k, v in merged.items()}
+        merged.update({k: str(v) for k, v in params.items()})
+        # msToken 同时作为查询参数参与签名（与浏览器行为一致，主页列表接口强校验）
+        merged.setdefault("msToken", self._ms_token)
         if not self._uifid:
             raise DouyinError(
                 "缺少 UIFID Cookie，无法生成 x-secsdk-web-signature。请重新扫码登录后重试",
@@ -156,6 +259,9 @@ class DouyinClient:
         except requests.RequestException as exc:
             logger.warning("请求异常 %s: %s", path, exc)
             raise DouyinError(f"网络请求失败: {exc}", code="NETWORK") from exc
+        finally:
+            # 无论成功失败都同步一次：失败的响应同样可能下发新 msToken
+            self._sync_session_cookies()
 
         logger.debug(
             "响应 %s -> HTTP %d, len=%d, content_type=%s, 摘要=%s",
@@ -349,7 +455,9 @@ class DouyinClient:
             logger.warning("读取作品总数失败 %s: %s", sec_user_id[:12], exc)
             return None
 
-    def fetch_home(self, sec_user_id: str, max_cursor: int = 0, limit: int | None = None, probe_size: bool = True) -> ParseResult:
+    def fetch_home(self, sec_user_id: str, max_cursor: int = 0, limit: int | None = None,
+                   probe_size: bool = True, stop_on_seen: set[str] | None = None,
+                   max_pages: int = 0) -> ParseResult:
         """获取用户主页全部作品（分页拉取）。
 
         抖音在风控/登录态失效时会返回三种"假成功"响应：
@@ -364,6 +472,14 @@ class DouyinClient:
         另有一类合法空页：aweme_list 为空但 max_cursor 正常推进、has_more=1，
         这是作品不可见/已删除时的正常分页，必须继续翻；只有游标卡住或字段
         缺失才算降级。两类空页分开计数，避免主页只拉到一部分就提前结束。
+
+        ``stop_on_seen``：增量模式。传入已见作品 id 集合，当某一页的作品**全部**
+        已在集合里时就停——更早的只会更旧，继续翻纯属浪费请求。这比"最多翻 N 页"
+        安全：正常账号 1 页收工，某天爆发更 30 条会自动多翻一页，首次/长期未检测
+        的账号依然一路翻到底，不会漏。停下时置 ``stopped_early=True``，
+        与"真拉完"（has_more=False）区分开。
+
+        ``max_pages``：硬性页数上限，0 表示不限制。仅用于"分批续拉"场景。
         """
         count = 18
         result = ParseResult(
@@ -384,6 +500,7 @@ class DouyinClient:
         max_soft_empty_pages = 60
         soft_empty_streak = 0
         cur_cursor = max_cursor
+        pages_fetched = 0
 
         # 分页拉全量（首页与后续页用同一套判定，避免首页降级被当成正常结果）
         while True:
@@ -393,6 +510,7 @@ class DouyinClient:
                 "max_cursor": cur_cursor,
                 "count": count,
             })
+            pages_fetched += 1
             raw_list = data.get("aweme_list")
             # 字段缺失或显式 null 都是降级响应：没有 aweme_list 不能证明"没有作品"
             degraded = raw_list is None
@@ -434,6 +552,26 @@ class DouyinClient:
             result.videos.extend(
                 self._to_video_item(v, probe_size=probe_size) for v in aweme_list if v
             )
+
+            # 增量模式：整页都是见过的作品 → 更早的只会更旧，直接停。
+            # 注意只判"整页无新"，单条新作品就继续翻，避免置顶/删除导致漏抓。
+            if stop_on_seen and aweme_list:
+                page_ids = {str((v or {}).get("aweme_id") or "") for v in aweme_list}
+                page_ids.discard("")
+                if page_ids and page_ids.issubset(stop_on_seen):
+                    result.stopped_early = True
+                    result.has_more = True
+                    logger.debug(
+                        "主页增量停止：本页 %d 条全部已见（游标=%s，累计 %d 条）",
+                        len(page_ids), cur_cursor, len(result.videos),
+                    )
+                    break
+
+            if max_pages and pages_fetched >= max_pages:
+                # 硬上限：留游标给下一次续拉，标记未拉完而不是拉完
+                result.incomplete = True
+                result.has_more = True
+                break
 
             if aweme_list:
                 # 本页有数据：空页计数清零，按常规 0.5s 间隔继续翻页

@@ -25,7 +25,7 @@ __all__ = ["DouyinSigner", "pick_uifid", "encode_pairs"]
 
 _DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
 )
 
 
@@ -37,11 +37,14 @@ class DouyinSigner:
       等字段口径一致；服务端接受非精确值（自洽即可）
     """
 
-    def __init__(self, user_agent: str = _DEFAULT_USER_AGENT) -> None:
+    def __init__(self, user_agent: str = _DEFAULT_USER_AGENT,
+                 browser_info: str = "") -> None:
         self.user_agent = user_agent
         self._abogus = ABogus(
             user_agent,
-            browser_info="2560|1040|2560|1080|2560|2560|2560|1080|Win32",
+            # 几何串默认值与 query 的 screen_width/height 同口径（1920x1080）；
+            # 调用方传入真实指纹时以传入值为准，避免签名与参数互相矛盾。
+            browser_info=browser_info or "1920|1040|1920|1080|1920|1920|1920|1080|Win32",
         )
 
     def sign(

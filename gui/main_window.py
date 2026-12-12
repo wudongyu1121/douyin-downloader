@@ -19,6 +19,7 @@ from PySide6.QtGui import QAction, QColor, QFont, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -44,6 +45,12 @@ from core.cookiejar import has_uifid, parse_cookie
 from core.data_transfer import export_backup, import_backup, inspect_backup, relink_local_videos
 from core.models import ItemType, TaskStatus, VideoItem, is_non_video
 from core.task_manager import TaskEvent, TaskManager
+
+# 视频库一次加载最多联网核对多少个账号。
+# 全选 200+ 账号时逐个拉主页 = 一台机器连刷 200 个主页，是最典型的脚本特征；
+# 请求量应该跟着用户的注意力走（他在看的账号才值得对着网端核对），
+# 其余账号先用本地已下载记录显示，等下次加载或后台自动检测再补。
+_NET_CHECK_PER_LOAD = 12
 
 _ICON = r"""
         ┌─────────────────────────┐
@@ -230,6 +237,15 @@ class MainWindow(QMainWindow):
         self._last_home: tuple[str, str] | None = None
         # 视频库当前选中加载的账号集合（行选中顺序即加载顺序）
         self._library_sec_uids: list[str] = []
+        # 视频库分页：_library_rows 是全量数据，_library_view 是过滤+排序后的可见行，
+        # 表格只画 _library_page 这一页的控件（10 万条也不会堆出 70 万个单元格）。
+        self._library_view: list[dict] = []
+        self._library_page: int = 0
+        self._library_page_size: int = 200
+        self._library_kw: str = ""
+        self._library_sort_col: int = 2
+        self._library_sort_desc: bool = True
+        self._library_rendering: bool = False
         # 账号库复选框勾选集合（仅供「检查勾选/下载新作品」，不控制视频库）
         self._account_checked: list[str] = []
         # 数据导入导出后台线程（同时只允许一个任务）
@@ -441,13 +457,43 @@ class MainWindow(QMainWindow):
         ])
         self.library_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.library_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.library_table.setSortingEnabled(True)  # 点击表头可排序；渲染期间会临时关闭
+        # 分页渲染：排序放在数据层做（表格自排会打乱分页），表头点击由我们接管
+        self.library_table.setSortingEnabled(False)
         self.library_table.verticalHeader().setVisible(False)
         header = self.library_table.horizontalHeader()
         restore_column_widths(self.library_table, "library")  # 列宽可拖动，自动持久化
-        header.sortIndicatorChanged.connect(lambda *_: self._apply_library_filter())
+        header.setSortIndicatorShown(True)
+        header.sectionClicked.connect(self._on_library_header_clicked)
+        self.library_table.itemChanged.connect(self._on_library_item_changed)
         self.library_table.cellDoubleClicked.connect(self._on_library_double_clicked)
         lay.addWidget(self.library_table)
+
+        # 翻页条：控件数量恒定，库再大也只画一页
+        page_row = QHBoxLayout()
+        self.library_prev_btn = QPushButton("上一页")
+        self.library_next_btn = QPushButton("下一页")
+        self.library_page_label = QLabel("—")
+        self.library_page_size = QComboBox()
+        for n in (100, 200, 500, 1000):
+            self.library_page_size.addItem(f"每页 {n} 条", n)
+        self.library_page_size.setCurrentIndex(1)
+        self.library_prev_btn.clicked.connect(
+            lambda: self._goto_library_page(self._library_page - 1)
+        )
+        self.library_next_btn.clicked.connect(
+            lambda: self._goto_library_page(self._library_page + 1)
+        )
+        self.library_page_size.currentIndexChanged.connect(self._on_library_page_size_changed)
+        page_row.addWidget(self.library_prev_btn)
+        page_row.addWidget(self.library_next_btn)
+        page_row.addWidget(self.library_page_label, 1)
+        page_row.addWidget(self.library_page_size)
+        lay.addLayout(page_row)
+
+        # 搜索防抖：10 万条重排一次约 0.2 秒，输入期间不逐键重算，停手 220ms 再跑
+        self._library_filter_timer = QTimer(self)
+        self._library_filter_timer.setSingleShot(True)
+        self._library_filter_timer.timeout.connect(self._apply_library_filter_now)
 
         row = QHBoxLayout()
         dl_checked_btn = QPushButton("添加")
@@ -825,7 +871,8 @@ class MainWindow(QMainWindow):
             "· 账号库：收藏账号、启动检查新作品、增量下载零重下\n"
             "· 视频库：已下载视频集中维护、缺失检测\n\n"
             "数据目录：exe 旁 DouyinDownloader_Data\\（config/cookie/日志/账号库）\n"
-            "保存结构：下载目录/账号名/(主页作品|合集名|单视频)/标题.mp4\n\n"
+            "保存结构：下载目录/账号名/标题.mp4（主页作品直接放账号目录下；\n"
+            "合集、单视频各带一层子目录）\n\n"
             "仅供个人学习研究使用。"
         )
         info.setWordWrap(True)
@@ -1422,8 +1469,9 @@ class MainWindow(QMainWindow):
         """按账号库选中账号加载视频库：优先本地已下载记录秒开，再后台异步刷新。"""
         sec_uids = list(self._library_sec_uids)
         if not sec_uids:
-            self.library_table.setRowCount(0)
             self._library_rows = []
+            self._library_view = []
+            self._render_library_page()
             self.library_stat.setText("视频库：请在账号库选中账号查看")
             return
         names = []
@@ -1436,8 +1484,10 @@ class MainWindow(QMainWindow):
         # 主页缓存只补本地没有的新作品；两者合并，避免缓存只有 0～19 条时把
         # 本地几百条已下载视频挤掉，导致"数量偏少"。
         first: list[dict] = []
+        # 归属索引只建一次（一次全表扫描），多账号秒开不再逐账号重扫
+        ownership = self.manager.library.ownership_index()
         for s in sec_uids:
-            local = self._fallback_library_videos(s)
+            local = self._fallback_library_videos(s, ownership)
             cached = self.manager.cached_account_videos(s)
             # 账号库有"网端确认空"的硬证据时秒开即标橙色「网端失效」，
             # 不必等后台核对（风控空页时后台核对可能永远给不出可信结论）。
@@ -1461,8 +1511,9 @@ class MainWindow(QMainWindow):
                 }
             )
         else:
-            self.library_table.setRowCount(0)
             self._library_rows = []
+            self._library_view = []
+            self._render_library_page()
             self.library_stat.setText(f"正在加载 [{label}] 的视频…")
 
         # 第二步：后台异步刷新最新主页（不阻塞界面；下载走 CDN 与列表刷新互不影响）
@@ -1622,8 +1673,20 @@ class MainWindow(QMainWindow):
         errors: list[str] = []   # 真正的异常（拉取抛错等）
         notes: list[str] = []    # 核对结论：只有网端可信时才可能标失效
         skipped: list[str] = []  # 未核对：下载/补链/解析/检查中，或账号无主页
+        ownership = self.manager.library.ownership_index()
+        # 每轮只核对一小撮账号，且随机抽：固定顺序 + 全量遍历，等于把"我在批量爬"
+        # 写在请求日志里。没抽到的账号本地记录照样完整显示，只是暂不判"网端失效"。
+        shuffled = list(sec_uids)
+        random.shuffle(shuffled)
+        check_set = set(shuffled[:_NET_CHECK_PER_LOAD])
+        deferred = len(sec_uids) - len(check_set)
+        if deferred > 0:
+            skipped.append(
+                f"本轮随机核对 {len(check_set)} 个账号，其余 {deferred} 个按本地记录显示"
+                f"（联网核对分批进行，避免短时间连刷多个主页）"
+            )
         for idx, sec_uid in enumerate(sec_uids):
-            local_videos = self._fallback_library_videos(sec_uid)
+            local_videos = self._fallback_library_videos(sec_uid, ownership)
             acc = self.manager.library.get_account(sec_uid) or {}
             # 网端曾明确确认"账号已无作品"的硬证据（profile=0 且主页完整为空）。
             # 它不依赖本次请求，风控/忙碌时依然可用；但本次网端返回了作品就不会
@@ -1631,6 +1694,16 @@ class MainWindow(QMainWindow):
             remote_empty_at = float(acc.get("remote_empty_at") or 0)
             # 下载/后台补链/解析时不再并发拉主页：浏览器会话叠加最容易触发风控，
             # 风控后拿到空列表会把本地已下载作品整批误标"已失效"。
+            if sec_uid not in check_set:
+                # 本轮未抽中：本地记录完整显示，remote_checked 只认旧硬证据，
+                # 避免把"没核对"误当成"网端没有"而整批标失效。
+                merged.extend(
+                    {"sec_uid": sec_uid, "item": v, "on_remote": False,
+                     "remote_checked": bool(remote_empty_at),
+                     "stale_known": bool(getattr(v, "stale_known", False))}
+                    for v in local_videos
+                )
+                continue
             if self.manager.is_library_check_busy():
                 skipped.append(f"{sec_uid[:8]}: 其他任务进行中，暂不联网核对")
                 merged.extend(
@@ -1718,11 +1791,16 @@ class MainWindow(QMainWindow):
                 hit.duration = v.duration
         return list(seen.values())
 
-    def _fallback_library_videos(self, sec_uid: str) -> list:
+    def _fallback_library_videos(self, sec_uid: str,
+                                 ownership: dict[str, list[str]] | None = None) -> list:
         """本地视频库：账号 new_videos + 归属该账号的已下载记录。
 
         归属优先用路径作者目录/作者名映射（author_aliases），兼容账号改名；
         没有映射时退回昵称精确匹配。这是视频库的主数据源，不依赖网络。
+
+        ownership：可传入预先建好的 ownership_index()（多账号循环时只建一次）。
+        原实现每账号都全表扫 10 万条记录做归属比对，选中多个账号时会把界面卡住；
+        倒排索引口径与 downloaded_for_account 完全一致，结果不变。
         """
         acc = self.manager.library.get_account(sec_uid) or {}
         nickname = acc.get("nickname", "")
@@ -1747,7 +1825,9 @@ class MainWindow(QMainWindow):
             )
             apply_non_video_mark(item.aweme_id, item)
             videos.append(item)
-        for aid, rec in self.manager.library.downloaded_for_account(sec_uid):
+        index = ownership if ownership is not None else self.manager.library.ownership_index()
+        for aid in index.get(sec_uid) or []:
+            rec = self.manager.library.get_downloaded(aid) or {}
             item = VideoItem(
                 aweme_id=aid,
                 title=rec.get("title") or aid,
@@ -1809,11 +1889,22 @@ class MainWindow(QMainWindow):
         if skipped:
             self._log(f"视频库：{skipped}，当前按本地记录显示（本次未判定失效）")
         videos = list(payload.get("videos") or [])
+        # 慢盘（U: 网络盘/机械盘）上逐条 Path.stat() 每条 1ms 量级，上千行就是几十秒——
+        # 这是视频库「加载越来越慢」的真正大头。先按目录一次性 scandir 成内存表，
+        # 之后 file_state() 直接查表，逐个 stat 的成本就没了。
+        prefetch_ids = []
+        for entry in videos:
+            one = entry.get("item") if isinstance(entry, dict) else entry
+            aid0 = getattr(one, "aweme_id", "") if one is not None else ""
+            if aid0:
+                prefetch_ids.append(aid0)
+        self.manager.library.prefetch_file_states(prefetch_ids)
         orange = QColor("#FF8C00")
 
-        self.library_table.setSortingEnabled(False)  # 渲染期间禁用排序，保证行按写入顺序
+        # 数据层重建；控件行由 _render_library_page 按当前页画
         self.library_table.setRowCount(0)
         self._library_rows = []
+        self._library_view = []
         total_size = 0
         missing = 0
         new_count = 0
@@ -1872,109 +1963,16 @@ class MainWindow(QMainWindow):
                 new_count += 1
             if private_blocked:
                 private_count += 1
-            row = self.library_table.rowCount()
-            self.library_table.insertRow(row)
-
             # 状态 / 勾选 / 入列统一由纯函数给出，避免三处判定日后分叉。
             action = self._download_action_for_row(
                 private_blocked=private_blocked, is_new=is_new, file_state=file_state,
                 remote_checked=remote_checked, on_remote=on_remote,
             )
-            check = QTableWidgetItem()
-            if private_blocked:
-                # 私密不可下：不可勾选，避免勾了也下不来还白跑一遍请求。
-                check.setFlags(Qt.ItemIsEnabled)
-            else:
-                check.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-                check.setCheckState(Qt.Checked if action["checked"] else Qt.Unchecked)
-            self.library_table.setItem(row, 0, check)
-
-            title_item = QTableWidgetItem(item.title or aid)
-            if item.create_time:
-                time_item = QTableWidgetItem(
-                    datetime.datetime.fromtimestamp(item.create_time).strftime("%Y-%m-%d %H:%M")
-                )
-            else:
-                # 老记录没有保存真实发布时间：宁可显示「—」，也不用下载时间冒充
-                time_item = QTableWidgetItem("—")
-                time_item.setToolTip(
-                    "这条是旧版本下载的记录，当时没有保存作品的真实发布时间。\n"
-                    "点「检查账号」或重新打开本页联网核对后会自动补全。"
-                )
-            # 状态判定统一走纯函数 _status_for_row：UI 只负责颜色/tooltip/尺寸，
-            # 避免"渲染一份判定、验证脚本另一份"日后分叉。
             status_text = action["status"]
-            status_item_color = None
-            grey = QColor("#909090")
-            if private_blocked:
-                # 私密/已删除：灰显保留，明确标出"不可下载"，不占未下载计数。
-                status_item_color = grey
-                size_text = "-"
-                path_text = "-"
-                title_item.setForeground(grey)
-                title_item.setToolTip(
-                    "这条作品在平台侧是「仅自己可见/私密」或已删除，拿不到播放地址，暂时无法下载。\n"
-                    "作品重新公开后，点「检查账号」或重新打开本页会自动变回红色「未下载」。"
-                )
-            elif is_new:
-                size_text = "-"
-                path_text = "-"
-                if status_text == "网端失效":
-                    # 新作品（账号库 new_videos 里挂着、本地还没下的作品）在网端
-                    # 已删除/不可见：与已下载作品同一套机制，橙色「网端失效」。
-                    # is_new 保持 True——账号库新作品数 == 视频库未下载行数不能破。
-                    status_item_color = orange
-                    title_item.setForeground(orange)
-                    stale_new_count += 1
-                else:
-                    title_item.setForeground(Qt.red)  # 未下载：标题红色
-            else:
-                path = rec.get("path", "")
-                size = int(rec.get("size") or 0)
-                if file_state == "ok":
-                    total_size += size
-                elif not stale_known:
-                    # stale_known 的行本来就没有本地副本，不能算进「文件缺失」
-                    missing += 1
-                size_text = _fmt_size(size) if size else "-"
-                path_text = path or "-"
-                if stale_known:
-                    # 只在账号库失效证据里的作品：本地没有副本可播放，橙色标注
-                    title_item.setForeground(orange)
-                    title_item.setToolTip(
-                        "这条作品当年在网端出现过，还没下载就消失（删除/隐藏/转私密），"
-                        "本地没有副本。账号库的「网端失效」把它算在内。"
-                    )
-                    status_item_color = orange
-                elif status_text == "文件缺失":
-                    # 有下载记录但本地文件缺失：正常显示，状态标注，不标红、不重新下载。
-                    title_item.setForeground(orange)
-                    status_item_color = orange
-                elif status_text == "网端失效":
-                    # 网端确实没有这条作品（本次可信核对，或账号库留有"网端确认空"
-                    # 的硬证据）：标题与状态列橙色，本地文件照常保留可播放。
-                    status_item_color = orange
-                    title_item.setForeground(orange)
-            size_item = QTableWidgetItem(size_text)
-            status_item = QTableWidgetItem(status_text)
-            if status_item_color is not None:
-                status_item.setForeground(status_item_color)
-            if status_text == "网端失效":
-                if stale_known:
-                    status_item.setToolTip(
-                        "这条作品网端已删除或转为不可见，本地也没有下载过（当年还没下就消失了）。\n"
-                        "账号库「网端失效」把它算在内；作品若重新公开，下次核对会自动转回红色「未下载」。"
-                    )
-                elif is_new:
-                    status_item.setToolTip(
-                        "这条作品还在账号库「新作品」里，但网端已删除或转为不可见，"
-                        "本地也没有下载，无法再下载。作品若重新公开，下次核对会自动变回红色「未下载」。"
-                    )
-                else:
-                    status_item.setToolTip(
-                        "该作品已从抖音删除或转为不可见，本地文件仍保留、可正常播放。"
-                        "这是历史本地副本，网端已无法重新下载。"
-                    )
+            # 新作品（账号库 new_videos 里挂着、本地还没下的作品）在网端已删除/不可见：
+            # is_new 保持 True——账号库新作品数 == 视频库未下载行数不能破；这里只计数供日志。
+            if is_new and status_text == "网端失效":
+                stale_new_count += 1
             # 本地列：只回答「这台电脑上有没有能播的文件」，与网端是否失效无关。
             # 网端失效但本地副本在的行 → 本地「正常」+ 状态橙色 + 标题橙色，
             # 一眼能分清"文件好好的，只是网端没了"。
@@ -1982,31 +1980,8 @@ class MainWindow(QMainWindow):
                 private_blocked=private_blocked, is_new=is_new,
                 stale_known=stale_known, file_state=file_state,
             )
-            local_item = QTableWidgetItem(local_state)
-            if local_state == "正常":
-                local_item.setToolTip(
-                    "本地副本在，可正常播放"
-                    + ("（网端已失效，见「状态」列）" if status_text == "网端失效" else "")
-                )
-            elif local_state == "缺失":
-                local_item.setForeground(orange)
-                local_item.setToolTip(
-                    "有下载记录但文件不在了（可能被移动或清理）。记录保留、不会重复下载，"
-                    "可先按「保存路径」找一下。"
-                )
-            else:
-                local_item.setForeground(grey)
-                local_item.setToolTip(
-                    "本地没有副本：未下载 / 私密不可下 / 当年没下就消失（只在失效证据里）。"
-                )
-            path_item = QTableWidgetItem(path_text)
-            self.library_table.setItem(row, 1, title_item)
-            self.library_table.setItem(row, 2, time_item)
-            self.library_table.setItem(row, 3, size_item)
-            self.library_table.setItem(row, 4, status_item)
-            self.library_table.setItem(row, 5, local_item)
-            self.library_table.setItem(row, 6, path_item)
-
+            # 数据行是唯一真源：颜色 / 提示 / 文本都在 _library_row_items 里由这些字段推导，
+            # 避免"渲染一份判定、别处另一份"日后分叉。
             data = {
                 "sec_uid": sec_uid,
                 "aweme_id": aid,
@@ -2036,17 +2011,22 @@ class MainWindow(QMainWindow):
                 "exists": None if (is_new or private_blocked) else (file_state == "ok"),
                 # 是否允许入下载队列（纯函数口径）：恢复后本地有 → False 跳过下载。
                 "enqueue": action["enqueue"],
+                # 勾选状态存在数据里：翻页 / 筛选 / 重排都不丢
+                "checked": bool(action["checked"]) and not private_blocked,
             }
-            # 行数据绑定到 item（排序后仍可正确映射，checkbox 随 item 一起移动）
-            for col in range(7):
-                it = self.library_table.item(row, col)
-                if it:
-                    it.setData(Qt.UserRole, data)
+            if not private_blocked and not is_new:
+                if file_state == "ok":
+                    total_size += int(data["size"])
+                elif not stale_known:
+                    # stale_known 的行本来就没有本地副本，不能算进「文件缺失」
+                    missing += 1
             self._library_rows.append(data)
-        # 启用表头排序并恢复默认：发布时间倒序（最新在上）
-        self.library_table.setSortingEnabled(True)
-        self.library_table.sortItems(2, Qt.DescendingOrder)
-        self._apply_library_filter()  # setRowCount(0) 清掉了隐藏状态，重建表格后重新套用搜索
+        # 默认按发布时间倒序（最新在上），再按当前搜索词过滤、画出第 1 页
+        self._library_sort_col = 2
+        self._library_sort_desc = True
+        self._library_page = 0
+        self._sync_library_sort_indicator()
+        self._rebuild_library_view()
         if filtered_non_video:
             self._log(f"视频库：已过滤 {filtered_non_video} 条图文/无视频直链作品（本地文件与下载记录保留）")
         if private_count:
@@ -2116,26 +2096,269 @@ class MainWindow(QMainWindow):
             stat += f"（加载异常: {error}，显示本地缓存）"
         self.library_stat.setText(stat)
 
+    # ---------------- 视频库分页渲染 ----------------
+    # 数据全量留在 self._library_rows（统计 / 勾选 / 排序都在数据上做），
+    # 表格只保留当前页的控件行：库涨到 10 万条也不会堆出几十万个单元格。
+
+    @staticmethod
+    def _library_search_blob(data: dict) -> str:
+        parts = [
+            data.get("title"), data.get("author"), data.get("path"),
+            data.get("status_text"), data.get("local_state"),
+            data.get("aweme_id"), data.get("sec_uid"),
+        ]
+        return " ".join(str(p) for p in parts if p).lower()
+
+    @staticmethod
+    def _library_sort_key(col: int):
+        """列 -> 排序键函数；数据里都是原始值，比按显示文本排更准。"""
+        if col == 1:
+            return lambda d: (d.get("title") or "").casefold()
+        if col == 2:
+            return lambda d: int(d.get("create_time") or 0)
+        if col == 3:
+            return lambda d: int(d.get("size") or 0)
+        if col == 4:
+            return lambda d: (d.get("status_text") or "")
+        if col == 5:
+            return lambda d: (d.get("local_state") or "")
+        if col == 6:
+            return lambda d: (d.get("path") or "").casefold()
+        return None
+
+    def _rebuild_library_view(self) -> None:
+        """按当前搜索词与排序重建可见行，并重画当前页（过滤/排序都在数据层）。"""
+        rows = self._library_rows
+        kw = (self._library_kw or "").strip().lower()
+        if kw:
+            rows = [r for r in rows if kw in self._library_search_blob(r)]
+        key = self._library_sort_key(self._library_sort_col)
+        if key is not None:
+            rows = sorted(rows, key=key, reverse=self._library_sort_desc)
+        self._library_view = list(rows)
+        pages = max(1, (len(rows) + self._library_page_size - 1) // self._library_page_size)
+        self._library_page = min(max(self._library_page, 0), pages - 1)
+        self._render_library_page()
+
+    def _render_library_page(self) -> None:
+        """只画当前页的控件行（唯一创建 QTableWidgetItem 的地方）。"""
+        table = self.library_table
+        self._library_rendering = True
+        try:
+            table.setUpdatesEnabled(False)
+            table.setRowCount(0)
+            start = self._library_page * self._library_page_size
+            page = self._library_view[start:start + self._library_page_size]
+            table.setRowCount(len(page))
+            for i, data in enumerate(page):
+                for col, item in enumerate(self._library_row_items(data)):
+                    item.setData(Qt.UserRole, data)
+                    table.setItem(i, col, item)
+        finally:
+            table.setUpdatesEnabled(True)
+            self._library_rendering = False
+        self._update_library_page_bar()
+
+    def _update_library_page_bar(self) -> None:
+        total = len(self._library_view)
+        size = max(1, self._library_page_size)
+        pages = max(1, (total + size - 1) // size)
+        start = self._library_page * size
+        end = min(start + size, total)
+        shown = f"第 {start + 1}–{end} 条" if total else "0 条"
+        extra = ""
+        if (self._library_kw or "").strip():
+            extra = f"（筛选中，库内共 {len(self._library_rows)} 条）"
+        self.library_page_label.setText(
+            f"第 {self._library_page + 1}/{pages} 页 · 共 {total} 条，当前显示 {shown}{extra}"
+        )
+        self.library_prev_btn.setEnabled(self._library_page > 0)
+        self.library_next_btn.setEnabled(self._library_page + 1 < pages)
+
+    def _goto_library_page(self, page: int) -> None:
+        pages = max(1, (len(self._library_view) + self._library_page_size - 1) // self._library_page_size)
+        page = min(max(int(page), 0), pages - 1)
+        if page == self._library_page:
+            return
+        self._library_page = page
+        self._render_library_page()
+        self.library_table.scrollToTop()
+
+    def _on_library_page_size_changed(self) -> None:
+        size = int(self.library_page_size.currentData() or 200)
+        if size == self._library_page_size:
+            return
+        self._library_page_size = size
+        self._library_page = 0
+        self._rebuild_library_view()
+
+    def _on_library_header_clicked(self, col: int) -> None:
+        """点表头排序：文本列默认升序，时间/大小默认倒序。"""
+        if col == 0:
+            return
+        if col == self._library_sort_col:
+            self._library_sort_desc = not self._library_sort_desc
+        else:
+            self._library_sort_col = col
+            self._library_sort_desc = col in (2, 3)
+        self._library_page = 0
+        self._sync_library_sort_indicator()
+        self._rebuild_library_view()
+
+    def _sync_library_sort_indicator(self) -> None:
+        order = Qt.DescendingOrder if self._library_sort_desc else Qt.AscendingOrder
+        self.library_table.horizontalHeader().setSortIndicator(self._library_sort_col, order)
+
+    def _on_library_item_changed(self, item: QTableWidgetItem) -> None:
+        """勾选列变动只回写数据行，不触发重排/重画。"""
+        if self._library_rendering or item is None or item.column() != 0:
+            return
+        data = item.data(Qt.UserRole)
+        if isinstance(data, dict):
+            data["checked"] = item.checkState() == Qt.Checked
+
+    def _library_row_items(self, data: dict) -> list[QTableWidgetItem]:
+        """一条视频数据 -> 7 个单元格；颜色 / 提示只在这里推导。"""
+        orange = QColor("#FF8C00")
+        grey = QColor("#909090")
+        aid = data.get("aweme_id") or ""
+        private_blocked = bool(data.get("private_blocked"))
+        is_new = bool(data.get("is_new"))
+        stale_known = bool(data.get("stale_known"))
+        file_state = data.get("file_state") or ""
+        status_text = data.get("status_text") or ""
+        local_state = data.get("local_state") or ""
+        detect_text = data.get("detect_text")
+
+        # 0) 勾选：私密不可下不可勾，避免勾了也下不来还白跑一遍请求
+        check = QTableWidgetItem()
+        if private_blocked:
+            check.setFlags(Qt.ItemIsEnabled)
+        else:
+            check.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            check.setCheckState(Qt.Checked if data.get("checked") else Qt.Unchecked)
+
+        # 1) 标题
+        title_item = QTableWidgetItem(data.get("title") or aid)
+        # 2) 发布时间
+        if data.get("create_time"):
+            time_item = QTableWidgetItem(
+                datetime.datetime.fromtimestamp(
+                    int(data["create_time"])
+                ).strftime("%Y-%m-%d %H:%M")
+            )
+        else:
+            # 老记录没有保存真实发布时间：宁可显示「—」，也不用下载时间冒充
+            time_item = QTableWidgetItem("—")
+            time_item.setToolTip(
+                "这条是旧版本下载的记录，当时没有保存作品的真实发布时间。\n"
+                "点「检查账号」或重新打开本页联网核对后会自动补全。"
+            )
+        # 3) 大小 / 状态 / 路径
+        status_color = None
+        if private_blocked:
+            # 私密/已删除：灰显保留，明确标出"不可下载"，不占未下载计数。
+            status_color = grey
+            size_text = "-"
+            path_text = "-"
+            title_item.setForeground(grey)
+            title_item.setToolTip(
+                "这条作品在平台侧是「仅自己可见/私密」或已删除，拿不到播放地址，暂时无法下载。\n"
+                "作品重新公开后，点「检查账号」或重新打开本页会自动变回红色「未下载」。"
+            )
+        elif is_new:
+            size_text = "-"
+            path_text = "-"
+            if status_text == "网端失效":
+                # 新作品在网端已删除/不可见：与已下载作品同一套机制，橙色「网端失效」。
+                # is_new 保持 True——账号库新作品数 == 视频库未下载行数不能破。
+                status_color = orange
+                title_item.setForeground(orange)
+            else:
+                title_item.setForeground(Qt.red)  # 未下载：标题红色
+        else:
+            size = int(data.get("size") or 0)
+            size_text = _fmt_size(size) if size else "-"
+            path_text = data.get("path") or "-"
+            if stale_known:
+                # 只在账号库失效证据里的作品：本地没有副本可播放，橙色标注
+                title_item.setForeground(orange)
+                title_item.setToolTip(
+                    "这条作品当年在网端出现过，还没下载就消失（删除/隐藏/转私密），"
+                    "本地没有副本。账号库的「网端失效」把它算在内。"
+                )
+                status_color = orange
+            elif status_text == "文件缺失":
+                # 有下载记录但本地文件缺失：正常显示，状态标注，不标红、不重新下载。
+                title_item.setForeground(orange)
+                status_color = orange
+            elif status_text == "网端失效":
+                # 网端确实没有这条作品（本次可信核对，或账号库留有"网端确认空"的硬证据）：
+                # 标题与状态列橙色，本地文件照常保留可播放。
+                status_color = orange
+                title_item.setForeground(orange)
+        size_item = QTableWidgetItem(size_text)
+        # 「检测缺失」后状态列临时覆盖为 正常/缺失（刷新后复位）
+        status_item = QTableWidgetItem(detect_text or status_text)
+        if detect_text:
+            default_color = self.library_table.palette().color(
+                self.library_table.foregroundRole()
+            )
+            title_item.setForeground(orange if detect_text == "缺失" else default_color)
+            status_color = orange if detect_text == "缺失" else None
+        if status_color is not None:
+            status_item.setForeground(status_color)
+        if status_text == "网端失效" and not detect_text:
+            if stale_known:
+                status_item.setToolTip(
+                    "这条作品网端已删除或转为不可见，本地也没有下载过（当年还没下就消失了）。\n"
+                    "账号库「网端失效」把它算在内；作品若重新公开，下次核对会自动转回红色「未下载」。"
+                )
+            elif is_new:
+                status_item.setToolTip(
+                    "这条作品还在账号库「新作品」里，但网端已删除或转为不可见，"
+                    "本地也没有下载，无法再下载。作品若重新公开，下次核对会自动变回红色「未下载」。"
+                )
+            else:
+                status_item.setToolTip(
+                    "该作品已从抖音删除或转为不可见，本地文件仍保留、可正常播放。"
+                    "这是历史本地副本，网端已无法重新下载。"
+                )
+        # 本地列：只回答「这台电脑上有没有能播的文件」，与网端是否失效无关。
+        local_item = QTableWidgetItem(local_state)
+        if local_state == "正常":
+            local_item.setToolTip(
+                "本地副本在，可正常播放"
+                + ("（网端已失效，见「状态」列）" if status_text == "网端失效" else "")
+            )
+        elif local_state == "缺失":
+            local_item.setForeground(orange)
+            local_item.setToolTip(
+                "有下载记录但文件不在了（可能被移动或清理）。记录保留、不会重复下载，"
+                "可先按「保存路径」找一下。"
+            )
+        else:
+            local_item.setForeground(grey)
+            local_item.setToolTip(
+                "本地没有副本：未下载 / 私密不可下 / 当年没下就消失（只在失效证据里）。"
+            )
+        path_item = QTableWidgetItem(path_text)
+        return [check, title_item, time_item, size_item, status_item, local_item, path_item]
+
     def _apply_library_filter(self) -> None:
-        """视频库搜索：只隐藏不匹配的行，不改勾选/选中/排序。"""
+        """搜索框变动：记下关键词，防抖后重算（不在逐键里重排 10 万条）。"""
         if not hasattr(self, "library_search"):
             return
-        kw = (self.library_search.text() or "").strip().lower()
-        for row in range(self.library_table.rowCount()):
-            parts: list[str] = []
-            for col in range(self.library_table.columnCount()):
-                cell = self.library_table.item(row, col)
-                if cell is not None:
-                    parts.append(cell.text())
-            cell = self.library_table.item(row, 1)
-            data = cell.data(Qt.UserRole) if cell else None
-            if isinstance(data, dict):
-                for key in ("title", "author", "path", "status_text", "local_state"):
-                    value = data.get(key)
-                    if value:
-                        parts.append(str(value))
-            hay = " ".join(parts).lower()
-            self.library_table.setRowHidden(row, bool(kw) and kw not in hay)
+        self._library_kw = self.library_search.text() or ""
+        timer = getattr(self, "_library_filter_timer", None)
+        if timer is not None:
+            timer.start(220)
+            return
+        self._apply_library_filter_now()
+
+    def _apply_library_filter_now(self) -> None:
+        self._library_page = 0
+        self._rebuild_library_view()
 
     def _refresh_library_table(self) -> None:
         """刷新视频库：按当前选中账号重新加载，无选中则清空提示。"""
@@ -2241,40 +2464,31 @@ class MainWindow(QMainWindow):
                 TaskEvent(type="library_non_video_marked", payload={"sec_uids": [sec_uid]})
             )
         self._log(f"已删除并标记跳过（不再显示/下载）: {aweme_id[:12]}")
-        rows = self.library_table.selectionModel().selectedRows()
-        if rows:
-            self.library_table.removeRow(rows[0].row())
         self._library_rows = [r for r in self._library_rows if r.get("aweme_id") != aweme_id]
+        self._rebuild_library_view()
         self._update_library_stat()
 
     def _detect_missing(self) -> None:
+        """逐条核对本地文件是否还在（全量数据，不只看当前页）。"""
+        lib = self.manager.library
+        # 先把各账号目录重新扫一遍（清掉旧缓存，拿真实现状），再逐条判定
+        lib.clear_fs_cache()
+        if ids := [r.get("aweme_id", "") for r in self._library_rows
+                   if isinstance(r, dict) and not r.get("is_new") and r.get("path")]:
+            lib.prefetch_file_states(ids)
         missing = 0
         checked_total = 0
-        default_color = self.library_table.palette().color(self.library_table.foregroundRole())
-        orange = QColor("#FF8C00")
-        for row in range(self.library_table.rowCount()):
-            item = self.library_table.item(row, 1)
-            if item is None:
-                continue
-            data = item.data(Qt.UserRole)
+        for data in self._library_rows:
             if not isinstance(data, dict) or data.get("is_new"):
                 continue
             checked_total += 1
-            path = data.get("path", "")
-            exists = bool(path) and Path(path).exists()
+            exists = lib.file_state(data.get("aweme_id", "")) == "ok"
             data["exists"] = exists
-            item.setData(Qt.UserRole, data)
-            for r in self._library_rows:
-                if r.get("aweme_id") == data.get("aweme_id"):
-                    r["exists"] = exists
-            # 缺失：标题+状态列橙色（与未下载红色区分）
-            item.setForeground(orange if not exists else default_color)
-            status_item = self.library_table.item(row, 4)
-            if status_item:
-                status_item.setText("正常" if exists else "缺失")
-                status_item.setForeground(orange if not exists else default_color)
+            # 状态列临时覆盖为 正常/缺失（与改造前一致，刷新后复位）
+            data["detect_text"] = "正常" if exists else "缺失"
             if not exists:
                 missing += 1
+        self._render_library_page()
         self._update_library_stat()
         if missing:
             self._log(f"检测到 {missing} 个文件缺失（标题与状态列已标记为橙色「缺失」）")
@@ -2282,20 +2496,23 @@ class MainWindow(QMainWindow):
             self._log(f"缺失检测完成：{checked_total} 个已下载文件全部存在")
 
     def _select_all_library(self) -> None:
-        """全选：勾选所有视频行（不区分已下载/缺失/未下载）。"""
-        for row in range(self.library_table.rowCount()):
-            check = self.library_table.item(row, 0)
-            if check:
-                check.setCheckState(Qt.Checked)
-        self._log("视频库：已全选全部视频")
+        """全选：勾选全部视频（跨页保持；私密不可下的行不勾）。"""
+        n = 0
+        for data in self._library_rows:
+            if data.get("private_blocked"):
+                continue
+            data["checked"] = True
+            n += 1
+        self._render_library_page()
+        self._log(f"视频库：已全选 {n} 条视频（翻页保持勾选）")
 
     def _unselect_all_library(self) -> None:
-        """全不选：清空所有勾选。"""
-        for row in range(self.library_table.rowCount()):
-            check = self.library_table.item(row, 0)
-            if check:
-                check.setCheckState(Qt.Unchecked)
+        """全不选：清空全部勾选（跨页）。"""
+        for data in self._library_rows:
+            data["checked"] = False
+        self._render_library_page()
         self._log("视频库：已取消全部勾选")
+
 
     def _add_checked_library(self) -> None:
         """将视频库勾选的视频（未下载/缺失均可）按账号分组添加到下载列表，不直接下载（统一由下载列表「开始下载」触发）。"""
@@ -2309,13 +2526,9 @@ class MainWindow(QMainWindow):
             return
         self._last_add_library_at = now
         groups: dict[str, list[dict]] = {}
-        for row in range(self.library_table.rowCount()):
-            check = self.library_table.item(row, 0)
-            item = self.library_table.item(row, 1)
-            if not check or not item:
-                continue
-            data = item.data(Qt.UserRole)
-            if not isinstance(data, dict) or check.checkState() != Qt.Checked:
+        # 勾选状态在数据行上，跨页勾选也能一次性入列
+        for data in self._library_rows:
+            if not isinstance(data, dict) or not data.get("checked"):
                 continue
             # 私密不可下：勾选也不算，直接排除（避免白跑一遍必然失败的请求）。
             if data.get("private_blocked"):

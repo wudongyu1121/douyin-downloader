@@ -1,12 +1,19 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+# curl_cffi 带一个编译好的 _wrapper.pyd（静态链接 libcurl-impersonate）。
+# PyInstaller 对它的二进制依赖识别不全，必须显式 collect，否则打出来的 exe
+# 一 import 就报 "cannot import name '_wrapper'"。
+from PyInstaller.utils.hooks import collect_all
+
+_cc_datas, _cc_binaries, _cc_hidden = collect_all("curl_cffi")
+
 
 a = Analysis(
     ['main.py'],
     pathex=[],
-    binaries=[],
-    datas=[('assets/app.ico', 'assets'), ('assets/icons', 'assets/icons')],
-    hiddenimports=[],
+    binaries=_cc_binaries,
+    datas=[('assets/app.ico', 'assets'), ('assets/icons', 'assets/icons')] + _cc_datas,
+    hiddenimports=_cc_hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

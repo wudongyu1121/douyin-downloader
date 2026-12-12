@@ -46,6 +46,11 @@ class LibraryStore:
         self.path = path or LIBRARY_FILE
         self._lock = threading.RLock()
         self._data: dict = {"accounts": {}, "downloaded": {}, "author_aliases": {}, "non_videos": {}}
+        # 本地文件存在性缓存：慢盘上逐条 Path.exists()/stat() 每条 1ms 量级，
+        # 视频库上千行就要几十秒。prefetch_file_states() 按目录一次性 scandir，
+        # 之后 file_state() 直接查表。None 表示未预热，走原始 stat 路径。
+        self._fs_cache: dict[str, int] | None = None
+        self._fs_dirs: set[str] = set()
         self.load()
 
     # ---------- 基础读写 ----------
@@ -160,10 +165,18 @@ class LibraryStore:
 
     @staticmethod
     def path_author(path: str) -> str:
-        """从 U:\\douyin\\作者名\\主页作品\\xx.mp4 提取作者目录名。"""
+        """从下载记录路径提取作者目录名。
+
+        兼容两种落盘结构（2026-12-11 起主页作品改为扁平存放）：
+          旧：U:\\douyin\\作者名\\主页作品\\标题.mp4  -> parts[-3]
+          新：U:\\douyin\\作者名\\标题.mp4          -> parts[-2]
+        合集/单视频仍带一层子目录，按旧规则取 parts[-3]。
+        """
         parts = Path(path or "").parts
-        if len(parts) >= 3:
+        if len(parts) >= 3 and parts[-2] in ("主页作品", "合集", "单视频"):
             return parts[-3]
+        if len(parts) >= 2:
+            return parts[-2]
         return ""
 
     def downloaded_for_account(self, sec_uid: str) -> list[tuple[str, dict]]:
@@ -804,6 +817,51 @@ class LibraryStore:
         with self._lock:
             return aweme_id in self._data["downloaded"]
 
+    # ---------- 本地文件存在性批量预热 ----------
+
+    def clear_fs_cache(self) -> None:
+        """丢弃文件存在性缓存（检测缺失 / 下载完成 / 文件变动后调用）。"""
+        with self._lock:
+            self._fs_cache = None
+            self._fs_dirs = set()
+
+    def prefetch_file_states(self, aweme_ids) -> int:
+        """按 aweme_id 批量预热本地文件存在性（一个目录一次 scandir）。
+
+        返回缓存到的文件数。慢盘（网络盘/机械盘）上这是视频库加载的主要优化：
+        逐条 stat 上千个文件要几十秒，按目录枚举只要几十毫秒。
+        只处理传入的 aweme_id，未覆盖的路径仍走后一条 stat 兜底。
+        """
+        with self._lock:
+            dl = self._data["downloaded"]
+            parents: dict[str, None] = {}
+            for aid in aweme_ids:
+                rec = dl.get(aid)
+                if not rec:
+                    continue
+                path = rec.get("path") or ""
+                if path:
+                    parents[str(Path(path).parent)] = None
+            cache: dict[str, int] = {}
+            dirs: set[str] = set()
+            for d in parents:
+                try:
+                    with os.scandir(d) as it:
+                        for entry in it:
+                            try:
+                                if entry.is_file(follow_symlinks=False):
+                                    cache[str(entry.path).lower()] = entry.stat(
+                                        follow_symlinks=False
+                                    ).st_size
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+                dirs.add(d.lower())
+            self._fs_cache = cache
+            self._fs_dirs = dirs
+            return len(cache)
+
     def file_state(self, aweme_id: str) -> str:
         """本地文件状态：'none' 无记录 / 'missing' 记录存在但文件缺失 / 'ok' 文件存在。
 
@@ -817,6 +875,14 @@ class LibraryStore:
             path = rec.get("path") or ""
             if not path:
                 return "missing"
+            cache = self._fs_cache
+            if cache is not None:
+                size = cache.get(str(path).lower())
+                if size is not None:
+                    return "ok" if size > 0 else "missing"
+                # 该目录已扫过、表里没有 → 文件确实不在了（省掉一次 stat）
+                if str(Path(path).parent).lower() in self._fs_dirs:
+                    return "missing"
             try:
                 p = Path(path)
                 return "ok" if p.exists() and p.is_file() and p.stat().st_size > 0 else "missing"
@@ -869,7 +935,35 @@ class LibraryStore:
                 "group": group,
                 "create_time": int(create_time or 0),
             }
+            # 新文件刚落地：丢掉存在性缓存，下次 file_state 走一次真实 stat
+            self._fs_cache = None
+            self._fs_dirs = set()
             self.save()
+
+    def bulk_register_downloaded(self, records: list[dict]) -> int:
+        """批量登记下载记录（历史数据导入用）。
+
+        逐条走 register_downloaded 会每次 save() 整个库（O(n²)），导入数万条时不可用；
+        这里只在末尾写盘一次。已存在的 aweme_id 会被覆盖（以本次导入为准）。
+        """
+        added = 0
+        with self._lock:
+            for rec in records:
+                aid = str(rec.get("aweme_id") or "")
+                if not aid:
+                    continue
+                self._data["downloaded"][aid] = {
+                    "path": rec.get("path", ""),
+                    "size": int(rec.get("size") or 0),
+                    "ts": float(rec.get("ts") or time.time()),
+                    "title": rec.get("title", ""),
+                    "author": rec.get("author", ""),
+                    "group": rec.get("group", ""),
+                    "create_time": int(rec.get("create_time") or 0),
+                }
+                added += 1
+            self.save()
+        return added
 
     def backfill_download_create_times(self, mapping: dict[str, int]) -> int:
         """用网端/缓存拿到的真实发布时间补全历史下载记录。
@@ -897,6 +991,8 @@ class LibraryStore:
         with self._lock:
             if aweme_id in self._data["downloaded"]:
                 del self._data["downloaded"][aweme_id]
+                self._fs_cache = None
+                self._fs_dirs = set()
                 self.save()
                 return True
             return False

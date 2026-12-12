@@ -4,6 +4,7 @@
 直接运行：python tests/test_core_logic.py
 """
 import os
+import string
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -91,4 +92,121 @@ print("[7] 模型/配置 OK")
 assert Downloader(concurrency=2).max_workers == 2
 print("[8] 下载器 OK")
 
-print("\n全部通过（8/8）")
+# 9. msToken：主页列表接口强校验，缺失即 HTTP 200 空响应（2026-12-09 抖音变更）
+from core.api import current_ms_token, gen_ms_token  # noqa: E402
+
+_mt = gen_ms_token()
+assert len(_mt) == 107, f"msToken 应为 107 位，实为 {len(_mt)}"
+assert set(_mt) <= set(string.ascii_letters + string.digits + "-_"), "msToken 含非法字符"
+assert gen_ms_token() != gen_ms_token(), "每次生成应不同（随机）"
+assert current_ms_token() == current_ms_token(), "同一进程内应复用同一个 msToken"
+print("[9] msToken 生成 OK")
+
+# 10. 落盘结构：主页作品扁平到账号目录，作者识别兼容新旧两种路径
+from core.library import LibraryStore  # noqa: E402
+
+assert LibraryStore.path_author(r"U:\douyin\张三\主页作品\a_1.mp4") == "张三", "旧结构作者识别"
+assert LibraryStore.path_author(r"U:\douyin\张三\a_1.mp4") == "张三", "新结构作者识别"
+assert LibraryStore.path_author(r"U:\douyin\张三\合集\a_1.mp4") == "张三", "合集作者识别"
+assert LibraryStore.path_author("a.mp4") == "", "过短路径应返回空"
+print("[10] 落盘结构 OK")
+
+# 11. 文件存在性缓存：慢盘上逐条 stat 是视频库加载卡死的主因，改成按目录 scandir 一次
+import tempfile  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from core.library import LibraryStore as _LS  # noqa: E402
+
+with tempfile.TemporaryDirectory() as _td:
+    _root = Path(_td)
+    _d1 = _root / "账号A"
+    _d1.mkdir()
+    _f1 = _d1 / "a_1.mp4"
+    _f1.write_bytes(b"x" * 16)
+    _lib = _LS(_root / "library.json")
+    _lib.register_downloaded("aid_1", str(_f1), size=16, title="t1", author="账号A")
+    _lib.register_downloaded("aid_gone", str(_d1 / "缺失.mp4"), size=0, title="t2")
+    # 未预热：走原始 stat 路径，结果应与预热一致
+    assert _lib.file_state("aid_1") == "ok"
+    assert _lib.file_state("aid_gone") == "missing"
+    _n = _lib.prefetch_file_states(["aid_1", "aid_gone"])
+    assert _n == 1, f"应缓存 1 个真实文件，实为 {_n}"
+    assert _lib.file_state("aid_1") == "ok", "预热后存在文件应为 ok"
+    assert _lib.file_state("aid_gone") == "missing", "目录已扫过但文件不在应判缺失"
+    # 缓存命中时不再碰磁盘：文件被删掉、但没清缓存，仍返回 ok（缓存语义）
+    _f1.unlink()
+    assert _lib.file_state("aid_1") == "ok", "未失效前应命中缓存"
+    _lib.clear_fs_cache()
+    assert _lib.file_state("aid_1") == "missing", "清缓存后应看到文件已被删"
+print("[11] 文件存在性缓存 OK")
+
+# 12. 人类节奏：重尾分布 + 昼夜节律
+import statistics  # noqa: E402
+import time as _t  # noqa: E402
+
+import core.human as _h  # noqa: E402
+
+_v = [_h.human_delay(3.0) for _ in range(2000)]
+assert 2.6 < statistics.median(_v) < 3.4, "重尾间隔的中位数应≈3s"
+_p95 = sorted(_v)[int(len(_v) * 0.95)]
+assert _p95 > 5.0, f"P95 应明显大于中位数（重尾），实为 {_p95:.2f}"
+assert max(_v) <= 18.01, "不得越过 6x 上限"
+assert len(set(round(x, 6) for x in _v)) > 1900, "分布应连续，不能堆在固定档位"
+_h0 = _h.hour_factor(_t.mktime((2026, 12, 12, 0, 0, 0, 0, 0, -1)))
+_h20 = _h.hour_factor(_t.mktime((2026, 12, 12, 20, 0, 0, 0, 0, -1)))
+assert _h0 < 0.15 and _h20 > 1.0, f"节律倍率异常（0点 {_h0} / 20点 {_h20}）"
+assert _h.night_rest(_t.mktime((2026, 12, 12, 3, 0, 0, 0, 0, -1)))
+assert not _h.night_rest(_t.mktime((2026, 12, 12, 15, 0, 0, 0, 0, -1)))
+assert 60 <= _h.seconds_until(7) <= 86400, "距下一个 7 点应在 1 分钟~24 小时"
+print("[12] 人类节奏 OK")
+
+# 13. 增量翻页：整页已见即停，且不误判"拉完"
+import types as _types  # noqa: E402
+
+from core.api import DouyinClient as _DC  # noqa: E402
+
+
+def _fake(pages):
+    c = _DC.__new__(_DC)
+    st = {"i": 0}
+
+    def _get_json(self, path, params, timeout=None):
+        i = st["i"]
+        st["i"] += 1
+        if i >= len(pages):
+            return {"aweme_list": [], "has_more": False, "max_cursor": 0}
+        ids, more = pages[i]
+        return {
+            "aweme_list": [
+                {"aweme_id": a, "desc": "t", "create_time": 1700000000,
+                 "video": {"play_addr": {"url_list": []}}}
+                for a in ids
+            ],
+            "has_more": more,
+            "max_cursor": (i + 1) * 100,
+        }
+
+    c._get_json = _types.MethodType(_get_json, c)
+    return c, st
+
+
+_c, _st = _fake([(["n1", "a1"], True), (["a2", "a3"], True), (["a4"], False)])
+_r = _c.fetch_home("sec", stop_on_seen={"a1", "a2", "a3", "a4"})
+assert _st["i"] == 2, f"第 2 页整页已见应停，实际请求 {_st['i']} 页"
+assert _r.stopped_early and _r.has_more, "提前停止要标记 stopped_early 且保留 has_more"
+assert len(_r.videos) == 4, "两页作品都要保留"
+
+_c2, _st2 = _fake([([f"b{i}"], True) for i in range(3)] + [(["b3"], False)])
+_r2 = _c2.fetch_home("sec", stop_on_seen=None)
+assert _st2["i"] == 4 and not _r2.stopped_early, "无已见集合时一路翻到底"
+
+_c3, _st3 = _fake([([f"c{i}"], True) for i in range(10)])
+_r3 = _c3.fetch_home("sec", max_pages=3)
+assert _st3["i"] == 3 and _r3.incomplete and _r3.max_cursor == 300, "页数硬上限应停在游标处"
+
+_c4, _st4 = _fake([([], False)])
+_r4 = _c4.fetch_home("sec", stop_on_seen={"x"})
+assert not _r4.stopped_early and not _r4.has_more, "真空账号不得误判为提前停止"
+print("[13] 增量翻页 OK")
+
+print("\n全部通过（13/13）")

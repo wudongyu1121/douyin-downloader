@@ -39,6 +39,7 @@ def _locate_data_dir() -> Path:
 CONFIG_DIR = _locate_data_dir()
 CONFIG_FILE = CONFIG_DIR / "config.json"
 COOKIE_FILE = CONFIG_DIR / "cookie.txt"
+BROWSER_FP_FILE = CONFIG_DIR / "browser_fp.json"
 
 
 def _migrate_legacy() -> None:
@@ -135,6 +136,30 @@ class AppConfig:
             key, _, value = part.partition("=")
             result[key.strip()] = value.strip()
         return result
+
+    # ---- 浏览器指纹（登录窗口采集的真实值）----
+    #
+    # 公共参数里的 screen / cpu 核数 / 内存过去是写死的（2560x1080 / 24 核 / 8G），
+    # 与登录那台机器实际值不一致时，query 参数和 s_v_web_id 背后的设备画像就矛盾。
+    # 登录窗口用 runJavaScript 采集一次落盘，之后所有请求都按真实值走。
+
+    def save_browser_fp(self, fp: dict) -> None:
+        try:
+            BROWSER_FP_FILE.write_text(
+                json.dumps(fp, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("保存浏览器指纹失败: %s", exc)
+
+    def load_browser_fp(self) -> dict:
+        try:
+            if BROWSER_FP_FILE.exists():
+                data = json.loads(BROWSER_FP_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:  # noqa: BLE001
+            pass
+        return {}
 
 
 config = AppConfig()

@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from core.config import CONFIG_DIR, config
 from core.cookiejar import has_uifid, read_profile_cookies
+from core.http import BROWSER_UA
 
 logger = logging.getLogger(__name__)
 
@@ -33,12 +34,34 @@ LOGIN_URL = "https://www.douyin.com/"
 # 出现任一字段即判定为已登录（sessionid / sid_guard 为登录态强凭证）
 _LOGIN_KEYS = ("sessionid", "sid_guard")
 
-# 覆盖 QtWebEngine 内置 Chromium 的 UA：抖音对过旧 Chromium UA 会提示「浏览器版本过低」
-# 统一伪装为当前主流 Chrome 版本，避免登录页被拦截
-CHROME_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
-)
+# 覆盖 QtWebEngine 内置 Chromium 的 UA：抖音对过旧 Chromium UA 会提示「浏览器版本过低」。
+# 直接复用 core.http.BROWSER_UA —— 登录、解析、下载必须是同一个身份，
+# 三个地方各写一份版本号迟早会漂移。
+CHROME_UA = BROWSER_UA
+
+# 登录成功时顺手采集真实浏览器参数（屏幕 / 核数 / 内存 / 语言）。
+# 公共参数里这些值过去是写死的，与实际机器不符时与 s_v_web_id 背后的设备画像矛盾。
+_FP_JS = """
+(() => {
+  try {
+    const s = window.screen || {};
+    const n = navigator || {};
+    return {
+      screen: { width: s.width, height: s.height,
+                availWidth: s.availWidth, availHeight: s.availHeight,
+                colorDepth: s.colorDepth },
+      hardwareConcurrency: n.hardwareConcurrency,
+      deviceMemory: n.deviceMemory,
+      language: n.language,
+      languages: n.languages,
+      platform: n.platform,
+      devicePixelRatio: window.devicePixelRatio,
+      timezone: (Intl.DateTimeFormat().resolvedOptions() || {}).timeZone,
+      userAgent: n.userAgent
+    };
+  } catch (e) { return null; }
+})()
+"""
 
 
 class LoginWindow(QDialog):
@@ -158,11 +181,42 @@ class LoginWindow(QDialog):
         QTimer.singleShot(1200, self._do_save)
 
     def _do_save(self) -> None:
+        """先采集真实浏览器参数，再保存 Cookie（JS 没回也算，指纹缺失只影响参数精度）。"""
+        self._saved = False
+        try:
+            page = self.view.page() if self.view is not None else None
+            if page is not None:
+                page.runJavaScript(_FP_JS, self._on_fp_collected)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("采集浏览器指纹失败: %s", exc)
+        # 兜底：1.2 秒内 JS 没回调就直接保存，不让登录流程卡住
+        QTimer.singleShot(1200, self._save_cookie_now)
+
+    def _on_fp_collected(self, result) -> None:
+        try:
+            if isinstance(result, dict) and result.get("screen"):
+                config.save_browser_fp(result)
+                logger.info(
+                    "浏览器指纹已保存：screen=%sx%s cores=%s mem=%s lang=%s",
+                    (result.get("screen") or {}).get("width"),
+                    (result.get("screen") or {}).get("height"),
+                    result.get("hardwareConcurrency"),
+                    result.get("deviceMemory"),
+                    result.get("language"),
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("保存浏览器指纹失败: %s", exc)
+        self._save_cookie_now()
+
+    def _save_cookie_now(self) -> None:
         """把收集到的 Cookie 合并 profile 里已持久化的全量 Cookie 后写入配置。
 
         只存 cookieAdded 收集到的 30 来个字段会丢掉 profile 里早就存在的设备级
         cookie（UIFID 等），保存后所有接口都会报「缺少 UIFID Cookie」。
         """
+        if getattr(self, "_saved", False):
+            return
+        self._saved = True
         # profile 里持久化的全量 cookie 打底，内存里刚捕获的覆盖（更新）
         jar = read_profile_cookies(CONFIG_DIR / "webprofile" / "Cookies")
         jar.update(self._cookies)

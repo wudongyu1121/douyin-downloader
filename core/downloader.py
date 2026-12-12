@@ -12,6 +12,7 @@ from pathlib import Path
 import requests
 
 from .config import config
+from .http import BROWSER_UA, IMPERSONATE, HttpSession
 from .models import TaskStatus, VideoItem
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,10 @@ class Downloader:
         self.on_progress = on_progress          # func(item)
         self.on_finished = on_finished          # func(item)
         self._semaphore = threading.Semaphore(self.max_workers)
+        # CDN 请求走同一套浏览器指纹：过去这里是 "Mozilla/5.0"，同一个 IP 下
+        # 与 API 的完整 Chrome UA 并排出现，是最明显的一处身份矛盾。
+        # 不带站点 Cookie —— 真实浏览器拉媒体文件时也不带。
+        self._session = HttpSession(cookie="", timeout=float(config.get("timeout") or 30))
         self._pause_event = threading.Event()
         self._pause_event.set()
         self._stop_event = threading.Event()
@@ -121,7 +126,15 @@ class Downloader:
 
     def _download_once(self, item: VideoItem, final_path: Path, part_path: Path) -> None:
         """单次下载，支持断点续传。"""
-        headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.douyin.com/"}
+        headers = {
+            "User-Agent": BROWSER_UA,
+            "Referer": "https://www.douyin.com/",
+            "Accept": "*/*",
+            "Sec-Fetch-Dest": "video",
+            "Sec-Fetch-Mode": "no-cors",
+            "Sec-Fetch-Site": "cross-site",
+            "Range": "bytes=0-",
+        }
         existed = 0
         if part_path.exists():
             existed = part_path.stat().st_size
@@ -134,7 +147,12 @@ class Downloader:
             return
 
         headers["Range"] = f"bytes={existed}-"
-        resp = requests.get(item.url, headers=headers, stream=True, timeout=config.get("timeout"))
+        resp = self._session.get(
+            item.url,
+            headers=headers,
+            stream=True,
+            timeout=float(config.get("timeout") or 30),
+        )
         resp.raise_for_status()
 
         # 服务器不支持 Range 时从头下载

@@ -109,6 +109,7 @@ class ParseResult:
     incomplete: bool = False  # 翻页因连续空页达到重试上限提前结束（作品总数未拉完）
     soft_empty_pages: int = 0  # 合法空页（游标正常前进）累计页数，仅用于日志与诊断
     login_required: bool = False  # 接口回「需登录」引导（not_login_module），重试无用
+    stopped_early: bool = False  # 撞见整页已见作品而提前停止（增量模式，不是拉完）
 
     @property
     def group_name(self) -> str:

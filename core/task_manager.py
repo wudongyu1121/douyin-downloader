@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
+from . import human
 from .api import DouyinClient, DouyinError
 from .config import CONFIG_DIR, config
 from .downloader import Downloader
@@ -71,6 +72,22 @@ class TaskManager:
         # 直接用本地视频库显示，避免连续点选反复触发抖音限流。
         self._fetch_cooldown: dict[str, float] = {}
         self._fetch_cooldown_sec = 120.0
+        # 主页列表接口（/aweme/post/）限额窗口：一旦返回 HTTP 200 空响应，
+        # 该接口会被抖音按"接口维度"限流一段时间（详情接口仍可用）。
+        # 窗口内不再打主页接口，直链刷新改走详情接口，避免持续踩限流把窗口拖长。
+        self._post_blocked_until = 0.0
+        self._post_block_sec = 600.0
+        # 主页接口全局闸门：并发压到 1，相邻请求间隔 2~4 秒。
+        # 2026-12-12 实测并发 4 次/秒、一小时近 800 次后接口直接 444（WAF 拒绝），
+        # 而详情接口同时全部正常——说明平台对 /aweme/post/ 有独立的高压风控。
+        self._post_gate = threading.Lock()
+        self._last_post_ts = 0.0
+        self._post_post_gap = (2.0, 4.0)
+        # 连续失败次数：决定退避时长（600s → 1800s → 3600s）
+        self._post_strikes = 0
+        # 连续「空列表但 has_more=1」的账号数：连续 3 个即判接口被软限流
+        self._post_empty_streak = 0
+        self._load_post_block()
 
     def set_event_handler(self, handler: Callable[[TaskEvent], None]) -> None:
         self.on_event = handler
@@ -257,7 +274,9 @@ class TaskManager:
         group = task.parse_result.group_name
         sub = ""
         if task.parse_result.item_type == ItemType.HOME_POSTS:
-            sub = "主页作品"
+            # 主页作品直接落在账号目录下，不再套"主页作品"一层：
+            # 下载目录/账号名/标题.mp4（2026-12-11 按用户要求改为扁平结构）
+            sub = ""
             # 主页作品的落盘目录用账号固定的 dir_name（绑定 sec_uid），而不是昵称：
             # 改名不再让同一账号在硬盘上分裂，两个账号昵称撞车也不会混进同一目录。
             sec = str(task.parse_result.key or "")
@@ -267,7 +286,9 @@ class TaskManager:
             sub = "合集"
         else:
             sub = "单视频"
-        base_dir = f"{base}/{group}/{sub}"
+        # 合集/单视频仍保留一层子目录：同名作品可能同时属于主页与合集，
+        # 拍平会与账号目录下的主页作品重名。
+        base_dir = f"{base}/{group}" + (f"/{sub}" if sub else "")
 
         pending: list[VideoItem] = []
         skipped = 0
@@ -510,10 +531,12 @@ class TaskManager:
             return 0.0
 
     def _refresh_urls_for_items(self, items: list[VideoItem]) -> list[VideoItem]:
-        """按账号批量重取直链（一个账号一次主页请求），返回已换成新链的条目。
+        """按账号批量重取直链，返回已换成新链的条目。
 
-        逐条调详情接口会被风控拦（HTTP 200 非 JSON），主页接口一次就能带回
-        整页作品的直链，因此按 sec_uid 分组、每账号只请求一次。
+        主路径：主页列表接口，一个账号一次请求就能带回整页作品的直链。
+        兜底路径：主页列表接口返回 HTTP 200 空响应（接口维度限流）时，
+        逐条走详情接口取链——2026-12-09 实测详情接口此时仍然可用，
+        这比整批 403 失败对用户友好得多。
         """
         groups: dict[str, list[VideoItem]] = {}
         with self._lock:
@@ -530,10 +553,17 @@ class TaskManager:
             with self._lock:
                 self._detail_filling += 1
             try:
-                result = DouyinClient().fetch_home(sec_uid, probe_size=False)
+                if self._post_api_blocked():
+                    # 限额窗口内直接走兜底，不再浪费一次必然失败的请求
+                    refreshed.extend(self._refresh_urls_by_detail(sec_uid, group))
+                    continue
+                result = self._home_fetch(sec_uid, probe_size=False)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("刷新直链失败 %s: %s", sec_uid[:12], exc)
                 self._log(f"刷新直链失败（{sec_uid[:8]}）：{exc}")
+                if isinstance(exc, DouyinError) and exc.code == "BAD_RESPONSE":
+                    self._block_post_api(str(exc))
+                refreshed.extend(self._refresh_urls_by_detail(sec_uid, group))
                 continue
             finally:
                 with self._lock:
@@ -548,8 +578,147 @@ class TaskManager:
             self._video_cache[sec_uid] = (time.time(), list(result.videos))
             if fresh and not result.incomplete:
                 self._store_home_cache(sec_uid, result)
-            time.sleep(random.uniform(0.8, 1.5))
+            time.sleep(human.human_delay(1.0, sigma=0.45, cap=3.5))
         return refreshed
+
+    def _post_api_blocked(self, now: float | None = None) -> bool:
+        """主页列表接口是否处于限额窗口内。"""
+        return (now if now is not None else time.time()) < self._post_blocked_until
+
+    def _post_state_file(self) -> Path:
+        return Path(CONFIG_DIR) / "post_block.json"
+
+    def _load_post_block(self) -> None:
+        """启动时恢复限额状态——限额必须跨重启生效。
+
+        原实现只存在内存里，重开程序后第一条主页请求必然再撞一次 444
+        （2026-12-12 17:00 重启后立刻吃 444 即为此因）。
+        """
+        try:
+            data = json.loads(self._post_state_file().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        until = float(data.get("until") or 0)
+        self._post_strikes = int(data.get("strikes") or 0)
+        if until > time.time():
+            self._post_blocked_until = until
+            logger.warning(
+                "主页接口限额延续：剩余 %.0f 秒（第 %d 次）",
+                until - time.time(), self._post_strikes,
+            )
+
+    def _save_post_block(self, reason: str = "") -> None:
+        try:
+            Path(CONFIG_DIR).mkdir(parents=True, exist_ok=True)
+            self._post_state_file().write_text(
+                json.dumps({
+                    "until": self._post_blocked_until,
+                    "strikes": self._post_strikes,
+                    "reason": reason[:120],
+                    "saved_at": time.time(),
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            logger.warning("保存主页限额状态失败: %s", exc)
+
+    def _post_ok(self) -> None:
+        """一次有效响应就清零连续失败计数，并删掉持久化限额。"""
+        if not self._post_strikes and not self._post_empty_streak:
+            return
+        self._post_strikes = 0
+        self._post_empty_streak = 0
+        try:
+            self._post_state_file().unlink()
+        except OSError:
+            pass
+
+    def _block_post_api(self, reason: str) -> None:
+        """记录主页列表接口进入限额窗口，窗口内改走详情接口。
+
+        幂等：已在窗口内时不重复加码（并发失败会重复调用）。
+        退避阶梯 600s → 1800s → 3600s，避免解开后立刻又被打死。
+        """
+        now = time.time()
+        if now < self._post_blocked_until:
+            return
+        self._post_strikes = min(self._post_strikes + 1, 5)
+        if self._post_strikes == 1:
+            sec = self._post_block_sec
+        elif self._post_strikes == 2:
+            sec = 1800.0
+        else:
+            sec = 3600.0
+        self._post_blocked_until = now + sec
+        self._save_post_block(reason)
+        logger.warning(
+            "主页列表接口不可用（%s），%.0f 秒内改走详情接口（连续第 %d 次）",
+            reason[:60], sec, self._post_strikes,
+        )
+        self._log(f"主页列表接口受限（连续第 {self._post_strikes} 次），"
+                  f"{sec / 60:.0f} 分钟内直链改走详情接口")
+
+    def _home_fetch(self, sec_uid: str, **kwargs):
+        """主页列表接口的唯一入口：全局限额 + 并发 1 + 请求间隔下限。
+
+        平台对 /aweme/post/ 的风控独立于详情接口：并发 4 次/秒或一小时近千次
+        调用会直接返回 444。这里把并发压到 1、相邻请求间隔 2~4 秒；
+        接口受限时抛 code=POST_BLOCKED，由调用方走详情兜底。
+        """
+        if time.time() < self._post_blocked_until:
+            raise DouyinError("主页列表接口限额中", code="POST_BLOCKED")
+        with self._post_gate:
+            if time.time() < self._post_blocked_until:
+                raise DouyinError("主页列表接口限额中", code="POST_BLOCKED")
+            # 间隔用重尾分布，夜间自动拉长；用户刚手动操作过则不套节律
+            # （人在现场等结果，不该被"凌晨该睡觉"拖住）
+            interactive = time.time() < self._manual_busy_until
+            gap = human.paced_delay(3.0, respect_hours=not interactive)
+            wait = self._last_post_ts + gap - time.time()
+            if wait > 0:
+                time.sleep(min(wait, 120.0))
+            self._last_post_ts = time.time()
+            try:
+                result = DouyinClient().fetch_home(sec_uid, **kwargs)
+            except DouyinError as exc:
+                if exc.code == "BAD_RESPONSE":
+                    self._block_post_api(exc.message)
+                raise
+        if result.videos:
+            self._post_empty_streak = 0
+            self._post_ok()
+        elif result.incomplete and not result.login_required:
+            # 空列表 + has_more=1 是接口软限流的典型形态（真的空账号会 has_more=0）
+            self._post_empty_streak += 1
+            if self._post_empty_streak >= 3:
+                self._block_post_api(f"连续 {self._post_empty_streak} 个账号主页空响应")
+        return result
+
+    def _refresh_urls_by_detail(self, sec_uid: str, group: list[VideoItem]) -> list[VideoItem]:
+        """兜底：逐条调详情接口取直链（带节流，避免把详情接口也打爆）。"""
+        client = DouyinClient()
+        out: list[VideoItem] = []
+        for idx, item in enumerate(group):
+            if idx:
+                time.sleep(human.human_delay(0.9, sigma=0.4, cap=3.0))
+            try:
+                res = client.fetch_single(item.aweme_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("详情取直链失败 %s: %s", item.aweme_id, exc)
+                continue
+            if not res.videos or not res.videos[0].url:
+                continue
+            src = res.videos[0]
+            item.url = src.url
+            if src.size and not item.size:
+                item.size = src.size
+            item.cover_url = item.cover_url or src.cover_url
+            out.append(item)
+        if out:
+            self._log(f"主页接口受限，已用详情接口取回 {len(out)}/{len(group)} 条直链（{sec_uid[:8]}）")
+        else:
+            logger.warning("详情接口也未取到直链 %s（%d 条）", sec_uid[:12], len(group))
+        return out
 
     def _refresh_stale_urls(self, items: list[VideoItem]) -> int:
         """下载前把"缺链 / 签名超龄"的直链换新，避免整批 403。"""
@@ -729,6 +898,11 @@ class TaskManager:
             and not is_non_video(v)
         ]
 
+        # 滚动维护"网端见过的作品 id"：增量停止的判据靠它。这个字段过去只读不写，
+        # 所以每次检查都得翻到底。保留最近 800 个，足够覆盖正常更新频率。
+        fresh_ids = [v.aweme_id for v in result.videos if v.aweme_id]
+        merged_seen = list(dict.fromkeys(fresh_ids + list(account.get("seen_video_ids") or [])))[:800]
+
         self.library.update_account(
             sec_uid,
             nickname=nickname,
@@ -738,6 +912,7 @@ class TaskManager:
             remote_empty_at=remote_empty_at,
             remote_image_count=remote_image_count,
             new_videos=new_videos,
+            seen_video_ids=merged_seen,
         )
         self._emit("accounts_updated", payload=self.library.all_accounts())
 
@@ -765,10 +940,40 @@ class TaskManager:
             self._retry_pending_dir_move(sec_uid)
             account = self.library.get_account(sec_uid) or account
         client = DouyinClient()
-        result = client.fetch_home(sec_uid, limit=limit)
+        # 已见集合 = 网端曾返回过的 id ∪ 已下载记录。撞见整页已见就停：
+        # 老实现每次都翻到 has_more=False，一个 2769 条的号要 154 页请求，
+        # 而"有没有新作品"看第一页就够了。首次/长期未检测的账号集合为空，
+        # 依然一路翻到底，不会漏。
+        seen_ids = set(account.get("seen_video_ids") or [])
+        try:
+            seen_ids |= {aid for aid, _ in self.library.downloaded_for_account(sec_uid)}
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            result = self._home_fetch(sec_uid, limit=limit,
+                                      stop_on_seen=seen_ids or None)
+        except DouyinError as exc:
+            if exc.code != "POST_BLOCKED":
+                raise
+            left = max(0, int(self._post_blocked_until - time.time()))
+            logger.info("账号 %s 检查跳过：主页接口限额中（剩余 %d 秒）", sec_uid[:12], left)
+            return {
+                "sec_uid": sec_uid,
+                "nickname": account.get("nickname", ""),
+                "new_count": 0,
+                "last_count": int(account.get("last_count") or 0),
+                "last_incomplete": False,
+                "login_required": False,
+                "new_videos": [],
+                "recovered": 0,
+                "skipped_blocked": True,
+            }
         nickname = result.nickname or account.get("nickname", "")
         # 需登录且一条都没拉到 = 等价于"未拉完"：保留历史总数，绝不能把 0 写回去
         incomplete = result.incomplete or (result.login_required and not result.videos)
+        # stopped_early：撞见已见作品主动停，不是失败。它拉到的只是"最近一段"，
+        # 不能用来统计网端总数/图文数，但结论（有没有新作品）是可信的。
+        partial = incomplete or result.stopped_early
 
         # 作品总数取网端当前真实数，但**本地已有的作品是硬下限**：
         # 网端删光/私密时本地还留着视频，账号库显示 0 是错的（用户口径），
@@ -779,7 +984,8 @@ class TaskManager:
         # 橙色「网端失效」；网端一旦重新有作品/降级不明就保留旧证据不清零。
         remote_empty_at = float(account.get("remote_empty_at") or 0)
         final_count = len(result.videos)
-        if incomplete:
+        if incomplete or (result.stopped_early and profile_count is None):
+            # 增量停止只拉到"最近一段"，没有 profile 数字时绝不能用它当总数
             final_count = max(final_count, old_count)
         if profile_count is not None and profile_count > 0:
             # 接口给出可信正数：以网端真实数字为准，网端已恢复 → 撤销失效证据。
@@ -820,7 +1026,7 @@ class TaskManager:
         # 数 is_image_post 才准；拉不全时图文会被低估，保留旧值不覆盖。
         # 夹到 [0, final_count]：网端作品减少时旧图文数不能超过当前总数。
         remote_image_count = account.get("remote_image_count")
-        if not incomplete:
+        if not partial:
             remote_image_count = sum(1 for v in result.videos if v.is_image_post)
         if remote_image_count is not None:
             remote_image_count = max(0, min(int(remote_image_count), final_count))
@@ -871,6 +1077,11 @@ class TaskManager:
         # （否则读不到旧名）。逻辑抽成方法，解析主页写回账号库时复用同一套。
         self._sync_nickname_change(sec_uid, account, nickname)
 
+        # 滚动维护"网端见过的作品 id"：增量停止的判据靠它。这个字段过去只读不写，
+        # 所以每次检查都得翻到底。保留最近 800 个，足够覆盖正常更新频率。
+        fresh_ids = [v.aweme_id for v in result.videos if v.aweme_id]
+        merged_seen = list(dict.fromkeys(fresh_ids + list(account.get("seen_video_ids") or [])))[:800]
+
         self.library.update_account(
             sec_uid,
             nickname=nickname,
@@ -880,6 +1091,7 @@ class TaskManager:
             remote_empty_at=remote_empty_at,
             remote_image_count=remote_image_count,
             new_videos=new_videos,
+            seen_video_ids=merged_seen,
         )
         if non_video_marked or recovered:
             # 新标记的图文已从 new_videos 剔除、恢复的私密已补回：立刻同步视频库，
@@ -933,6 +1145,9 @@ class TaskManager:
             self._emit("check_done", message="未勾选账号")
             return
         self._log(f"开始检查 {len(accounts)} 个账号的新作品…")
+        # 打散顺序：账号库里是稳定排序，每次都按同一个顺序访问等于把遍历 loc
+        # 写在请求日志里。真人翻关注列表不会按加入时间精确排队。
+        random.shuffle(accounts)
         total_new = 0
         for idx, (sec_uid, _acc) in enumerate(accounts):
             try:
@@ -950,7 +1165,8 @@ class TaskManager:
             self._emit("accounts_updated", payload=self.library.all_accounts())
             # 账号间随机间隔：真人不会连续秒翻多个主页，批量检查最易触发风控
             if idx < len(accounts) - 1:
-                gap = random.uniform(2.0, 5.0)
+                interactive = time.time() < self._manual_busy_until
+                gap = human.paced_delay(3.5, respect_hours=not interactive)
                 self._log(f"（间隔 {gap:.1f}s 后检查下一个账号）")
                 time.sleep(gap)
         self._log(f"检查完成，共发现 {total_new} 条新作品")
@@ -975,6 +1191,11 @@ class TaskManager:
         # 本地账号（路径作者目录补建，无 sec_uid）不做网端核对
         if sec_uid.startswith("local:"):
             return [], False
+        if self._post_api_blocked(now):
+            # 主页列表接口限额窗口内，整批核对必然全是空响应，直接跳过，
+            # 由调用方按"网端不可信"处理（保持本地状态，不误标失效）
+            logger.info("主页列表接口限额中，跳过网端核对 %s", sec_uid[:12])
+            return [], False
         until = self._fetch_cooldown.get(sec_uid, 0)
         if until > now:
             logger.info("账号 %s 处于风控冷却（还剩 %.0fs），跳过网端核对", sec_uid[:12], until - now)
@@ -983,8 +1204,7 @@ class TaskManager:
         if hit and now - hit[0] < 30:
             return list(hit[1]), True
         try:
-            client = DouyinClient()
-            result = client.fetch_home(sec_uid, probe_size=False)
+            result = self._home_fetch(sec_uid, probe_size=False)
         except Exception as exc:  # noqa: BLE001
             logger.warning("网端核对失败 %s: %s，冷却 %.0fs", sec_uid[:12], exc, self._fetch_cooldown_sec)
             self._fetch_cooldown[sec_uid] = now + self._fetch_cooldown_sec
@@ -1307,6 +1527,13 @@ class TaskManager:
         # 启动后先让出 30s，避开软件启动阶段的首屏加载与用户手动操作
         self._auto_check_stop.wait(30)
         while not self._auto_check_stop.is_set():
+            if human.night_rest():
+                # 凌晨 1-6 点：真人不会整夜匀速刷主页。直接睡到 7 点，
+                # 既省掉一整夜的请求，也让活跃曲线像人而不是像定时任务。
+                wait = human.seconds_until(7)
+                logger.info("夜间休息，%.1f 小时后恢复自动检测", wait / 3600)
+                self._auto_check_stop.wait(wait)
+                continue
             if not self.is_idle():
                 # 下载中/检查中/手动冷却期：等 30s 再看，绝不在忙碌时拉主页
                 self._auto_check_stop.wait(30)
@@ -1361,7 +1588,8 @@ class TaskManager:
                 self._log(f"自动检测[{acc_name}]异常，已跳过该账号（原因: {type(exc).__name__}: {exc}）")
                 self._emit("accounts_updated", payload=self.library.all_accounts())
             # 每个账号检测完成后间隔 2~5 分钟（随机）再检测下一个
-            gap = random.uniform(120, 300)
+            # 账号间隔同样走重尾 + 节律：夜间被 night_rest 拦住，白天中位 3 分钟
+            gap = human.paced_delay(180.0, respect_hours=True, cap=4.0)
             self._auto_check_stop.wait(gap)
 
     def download_aweme_list(self, sec_uid: str, videos: list[dict], auto_start: bool = True) -> None:
@@ -1441,14 +1669,14 @@ class TaskManager:
             nickname = next((i.author for i in items + missing if i.author), "")
 
         # 缺直链时先做一次主页刷新（同一账号一次请求，远低于逐条详情）。
-        if missing and not sec_uid.startswith("local:"):
+        if missing and not sec_uid.startswith("local:") and not self._post_api_blocked():
             fresh: dict[str, VideoItem] = {}
             hit = self._video_cache.get(sec_uid)
             if hit and time.time() - hit[0] < 120:
                 fresh = {v.aweme_id: v for v in hit[1] if v.aweme_id and v.url}
             if any(i.aweme_id not in fresh for i in missing):
                 try:
-                    result = DouyinClient().fetch_home(sec_uid, probe_size=False)
+                    result = self._home_fetch(sec_uid, probe_size=False)
                     fresh = {v.aweme_id: v for v in result.videos if v.aweme_id and v.url}
                     self._video_cache[sec_uid] = (time.time(), list(result.videos))
                     if not result.incomplete:
@@ -1527,7 +1755,7 @@ class TaskManager:
                     consecutive += 1
                     still.append(item)
                     logger.info("兜底补齐作品 %s 详情失败: %s", item.aweme_id[:12], exc)
-                time.sleep(random.uniform(0.8, 1.5))
+                time.sleep(human.human_delay(1.0, sigma=0.45, cap=3.5))
             items.extend(filled)
             missing = still
 
@@ -1601,9 +1829,14 @@ class TaskManager:
     def _download_new_worker(self, sec_uid: str, auto_start: bool = False) -> None:
         client = DouyinClient()
         try:
-            result = client.fetch_home(sec_uid, limit=54)
+            result = self._home_fetch(sec_uid, limit=54)
         except DouyinError as exc:
-            self._log(f"拉取新作品失败: {exc.message}")
+            if exc.code == "POST_BLOCKED":
+                left = max(0, int(self._post_blocked_until - time.time()))
+                self._log(f"主页列表接口受限，{left // 60} 分 {left % 60} 秒后自动解除；"
+                          f"本次未能拉取新作品列表")
+            else:
+                self._log(f"拉取新作品失败: {exc.message}")
             return
         # 图文/静态图配音频、无直链作品不进下载列表
         downloadable = [v for v in result.videos if not is_non_video(v)]

@@ -8,6 +8,7 @@ import random
 import re
 import string
 import time
+from typing import Callable
 
 import requests
 
@@ -166,8 +167,13 @@ class DouyinError(Exception):
 class DouyinClient:
     """抖音 Web 客户端。"""
 
-    def __init__(self, cookie: str | None = None, user_agent: str = USER_AGENT) -> None:
+    def __init__(self, cookie: str | None = None, user_agent: str = USER_AGENT,
+                 page_pacer: Callable[[], None] | None = None) -> None:
         self.user_agent = user_agent
+        # 翻页节流钩子：每页请求前调用一次，由上层注入（见 task_manager._home_fetch）。
+        # 节流不能写在 fetch_home 里死等 sleep——夜间倍率、手动豁免、限额状态
+        # 都只有任务管理层知道，客户端只负责"该发请求了就叫一下钩子"。
+        self._page_pacer = page_pacer
         self.session = HttpSession(
             cookie=(cookie if cookie is not None else config.load_cookie()).strip(),
             timeout=float(config.get("timeout") or 15),
@@ -457,7 +463,8 @@ class DouyinClient:
 
     def fetch_home(self, sec_user_id: str, max_cursor: int = 0, limit: int | None = None,
                    probe_size: bool = True, stop_on_seen: set[str] | None = None,
-                   max_pages: int = 0) -> ParseResult:
+                   max_pages: int = 0, want_ids: set[str] | None = None,
+                   empty_stop: int = 0, time_budget: float = 0.0) -> ParseResult:
         """获取用户主页全部作品（分页拉取）。
 
         抖音在风控/登录态失效时会返回三种"假成功"响应：
@@ -480,8 +487,19 @@ class DouyinClient:
         与"真拉完"（has_more=False）区分开。
 
         ``max_pages``：硬性页数上限，0 表示不限制。仅用于"分批续拉"场景。
+
+        ``want_ids`` / ``empty_stop``：定向刷新模式（只为主页里的某几条作品补直链）。
+        集齐 ``want_ids`` 就停，不必为了 3 条直链把整个账号翻到底；连续
+        ``empty_stop`` 页合法空页也停，剩下没找到的由调用方走详情接口兜底。
+        这两个参数只影响"何时停"，不影响任何计数与缓存判据。
+
+        ``time_budget``：单次拉取的墙钟上限（秒），0 表示不限制。给风控兜底——
+        实测过同一账号被空页一路带到 2022 年、连发 250+ 次 /aweme/post/，
+        页数上限按条数算不出来，只有时间能兜住。
         """
         count = 18
+        started_at = time.time()
+        found_ids: set[str] = set()
         result = ParseResult(
             item_type=ItemType.HOME_POSTS,
             key=sec_user_id,
@@ -504,6 +522,29 @@ class DouyinClient:
 
         # 分页拉全量（首页与后续页用同一套判定，避免首页降级被当成正常结果）
         while True:
+            if time_budget and time.time() - started_at > time_budget:
+                result.incomplete = True
+                result.has_more = True
+                logger.warning(
+                    "主页拉取超过 %.0fs 时间预算（已 %d 页 / %d 条），停止翻页",
+                    time_budget, pages_fetched, len(result.videos),
+                )
+                break
+            if pages_fetched and getattr(self, "_page_pacer", None) is not None:
+                # 页与页之间也要走人类节奏。原来只有进入本函数前节流一次，
+                # 内部仍是 0.5s 一页——实测出现过 1 秒 1 次、连发 88 次的情况。
+                self._page_pacer()
+            # 低产出尾部保护：翻过 10 页后若平均每页不到 7 条（正常的 1/2.5 以下），
+            # 说明已经翻进"只剩空页/零星不可见作品"的区间。实测有账号被空页
+            # 一路带到 2022 年、连发 250+ 次请求。标记未拉完，绝不当成"拉到底"。
+            if pages_fetched >= 10 and len(result.videos) < pages_fetched * 7:
+                result.incomplete = True
+                result.has_more = True
+                logger.warning(
+                    "主页翻到第 %d 页仅 %d 条（平均 %.1f 条/页），判定进入空尾，停止翻页",
+                    pages_fetched, len(result.videos), len(result.videos) / pages_fetched,
+                )
+                break
             cursor_before = cur_cursor
             data = self._get_json("/aweme/post/", {
                 "sec_user_id": sec_user_id,
@@ -552,6 +593,21 @@ class DouyinClient:
             result.videos.extend(
                 self._to_video_item(v, probe_size=probe_size) for v in aweme_list if v
             )
+
+            # 定向刷新：需要补链的作品都出现了，停止翻页（不再为 3 条直链扫全量）
+            if want_ids and aweme_list:
+                found_ids.update(
+                    str((v or {}).get("aweme_id") or "") for v in aweme_list
+                )
+                found_ids.discard("")
+                if want_ids.issubset(found_ids):
+                    result.stopped_early = True
+                    result.has_more = True
+                    logger.debug(
+                        "主页定向刷新：%d 条目标全部命中（%d 页，累计 %d 条）",
+                        len(want_ids), pages_fetched, len(result.videos),
+                    )
+                    break
 
             # 增量模式：整页都是见过的作品 → 更早的只会更旧，直接停。
             # 注意只判"整页无新"，单条新作品就继续翻，避免置顶/删除导致漏抓。
@@ -607,6 +663,14 @@ class DouyinClient:
                 soft_empty_streak += 1
                 empty_retries = 0
                 result.soft_empty_pages = soft_empty_streak
+                if empty_stop and soft_empty_streak >= empty_stop:
+                    # 定向刷新不需要把空页扫到底：没命中的目标交给详情接口，
+                    # 比再发几十次主页请求划算得多。
+                    logger.debug(
+                        "主页定向刷新：连续 %d 页空页，已收 %d 条，停止翻页",
+                        soft_empty_streak, len(result.videos),
+                    )
+                    break
                 if soft_empty_streak >= max_soft_empty_pages:
                     result.incomplete = True
                     result.has_more = False

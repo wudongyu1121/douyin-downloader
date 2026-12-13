@@ -7,13 +7,19 @@ from PyInstaller.utils.hooks import collect_all
 
 _cc_datas, _cc_binaries, _cc_hidden = collect_all("curl_cffi")
 
+# 坑：curl_cffi 依赖 cffi，而 cffi 的编译产物是**顶层**扩展模块 _cffi_backend
+# （不是 cffi 包的子模块），PyInstaller 不会顺着依赖收进来。缺了它的表现是
+# 打包后 import curl_cffi 成功、首次请求才报 "No module named '_cffi_backend'"，
+# 于是静默回退 requests——TLS 指纹在正式版里等于没做（2026-12-13 实测）。
+_cffi_hidden = ["_cffi_backend"]
+
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=_cc_binaries,
     datas=[('assets/app.ico', 'assets'), ('assets/icons', 'assets/icons')] + _cc_datas,
-    hiddenimports=_cc_hidden,
+    hiddenimports=_cc_hidden + _cffi_hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

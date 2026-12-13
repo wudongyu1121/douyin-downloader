@@ -209,4 +209,50 @@ _r4 = _c4.fetch_home("sec", stop_on_seen={"x"})
 assert not _r4.stopped_early and not _r4.has_more, "真空账号不得误判为提前停止"
 print("[13] 增量翻页 OK")
 
-print("\n全部通过（13/13）")
+# 14. 定向刷新与空尾保护：集齐即停 / 空页预算 / 低产出停止
+_c5, _st5 = _fake([([f"d{i}"], True) for i in range(6)])
+_r5 = _c5.fetch_home("sec", want_ids={"d1"}, max_pages=8, empty_stop=3)
+assert _st5["i"] == 2 and _r5.stopped_early, "目标命中后应立即停，不能继续翻页"
+assert _r5.has_more, "定向停止要保留 has_more"
+
+
+def _fake_pages(spec):
+    """spec: 每页条数列表，最后一页 has_more=False。"""
+    c = _DC.__new__(_DC)
+    st = {"i": 0}
+
+    def _get_json(self, path, params, timeout=None):
+        i = st["i"]
+        st["i"] += 1
+        n = spec[i] if i < len(spec) else 0
+        return {
+            "aweme_list": [
+                {"aweme_id": f"p{i}_{k}", "desc": "t", "create_time": 1700000000,
+                 "video": {"play_addr": {"url_list": []}}}
+                for k in range(n)
+            ],
+            "has_more": i < len(spec) - 1,
+            "max_cursor": (i + 1) * 1000,
+        }
+
+    c._get_json = _types.MethodType(_get_json, c)
+    return c, st
+
+
+_c6, _st6 = _fake_pages([0] * 6)
+_r6 = _c6.fetch_home("sec", want_ids={"zzz"}, max_pages=8, empty_stop=3)
+assert _st6["i"] == 3, f"连续 3 页空页应停，实际请求 {_st6['i']} 页"
+assert not _r6.incomplete, "定向刷新的空页预算不是故障，不该标记未拉完"
+
+_c7, _st7 = _fake_pages([1] * 40)
+_r7 = _c7.fetch_home("sec")
+assert _st7["i"] == 10, f"低产出尾部应停在第 10 页，实际 {_st7['i']} 页"
+assert _r7.incomplete and _r7.has_more, "空尾停止必须标记未拉完并保留游标"
+
+_c8, _st8 = _fake_pages([18] * 12)
+_r8 = _c8.fetch_home("sec")
+assert _st8["i"] == 12 and not _r8.incomplete, "满产出账号应正常翻到底，不许误判"
+assert len(_r8.videos) == 216
+print("[14] 定向刷新与空尾保护 OK")
+
+print("\n全部通过（14/14）")

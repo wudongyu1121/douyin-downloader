@@ -80,7 +80,9 @@ class TaskManager:
         # 主页接口全局闸门：并发压到 1，相邻请求间隔 2~4 秒。
         # 2026-12-12 实测并发 4 次/秒、一小时近 800 次后接口直接 444（WAF 拒绝），
         # 而详情接口同时全部正常——说明平台对 /aweme/post/ 有独立的高压风控。
-        self._post_gate = threading.Lock()
+        # RLock：_home_fetch 要全程持锁保证并发 1，而翻页过程中每页又调一次
+        # 同一个节流函数——可重入才不至于自己把自己锁死。
+        self._post_gate = threading.RLock()
         self._last_post_ts = 0.0
         self._post_post_gap = (2.0, 4.0)
         # 连续失败次数：决定退避时长（600s → 1800s → 3600s）
@@ -557,7 +559,14 @@ class TaskManager:
                     # 限额窗口内直接走兜底，不再浪费一次必然失败的请求
                     refreshed.extend(self._refresh_urls_by_detail(sec_uid, group))
                     continue
-                result = self._home_fetch(sec_uid, probe_size=False)
+                # 定向刷新：只补这几条直链，集齐即停；硬上限 8 页（约 144 条）、
+                # 连续 3 页空页即止，没命中的交给详情接口。
+                # 2026-12-13 实测：旧参数（无上限）为 3 条直链向同一账号
+                # 连发 250+ 次 /aweme/post/，1 秒 1 次，纯属自己撞风控。
+                want = {i.aweme_id for i in group if i.aweme_id}
+                result = self._home_fetch(sec_uid, probe_size=False,
+                                          want_ids=want or None,
+                                          max_pages=8, empty_stop=3)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("刷新直链失败 %s: %s", sec_uid[:12], exc)
                 self._log(f"刷新直链失败（{sec_uid[:8]}）：{exc}")
@@ -658,11 +667,28 @@ class TaskManager:
         self._log(f"主页列表接口受限（连续第 {self._post_strikes} 次），"
                   f"{sec / 60:.0f} 分钟内直链改走详情接口")
 
+    def _pace_post_page(self) -> None:
+        """主页接口每次请求前的节流（含页间）。
+
+        间隔用重尾分布，夜间自动拉长；用户刚手动操作过则不套节律
+        （人在现场等结果，不该被"凌晨该睡觉"拖住）。
+        可重入：_home_fetch 全程持锁时，翻页内部再调一次不会死锁。
+        """
+        with self._post_gate:
+            interactive = time.time() < self._manual_busy_until
+            gap = human.paced_delay(3.0, respect_hours=not interactive)
+            wait = self._last_post_ts + gap - time.time()
+            if wait > 0:
+                time.sleep(min(wait, 120.0))
+            self._last_post_ts = time.time()
+
     def _home_fetch(self, sec_uid: str, **kwargs):
-        """主页列表接口的唯一入口：全局限额 + 并发 1 + 请求间隔下限。
+        """主页列表接口的唯一入口：全局限额 + 并发 1 + 每页请求间隔下限。
 
         平台对 /aweme/post/ 的风控独立于详情接口：并发 4 次/秒或一小时近千次
-        调用会直接返回 444。这里把并发压到 1、相邻请求间隔 2~4 秒；
+        调用会直接返回 444。这里把并发压到 1、相邻请求间隔 2~4 秒——
+        注意是**每页**都要间隔，不是每次调用一次：旧实现只在入口等一次，
+        翻页循环内部仍是 0.5s，实测出现过 1 秒 1 次、单次刷新连发 88 次。
         接口受限时抛 code=POST_BLOCKED，由调用方走详情兜底。
         """
         if time.time() < self._post_blocked_until:
@@ -670,16 +696,11 @@ class TaskManager:
         with self._post_gate:
             if time.time() < self._post_blocked_until:
                 raise DouyinError("主页列表接口限额中", code="POST_BLOCKED")
-            # 间隔用重尾分布，夜间自动拉长；用户刚手动操作过则不套节律
-            # （人在现场等结果，不该被"凌晨该睡觉"拖住）
-            interactive = time.time() < self._manual_busy_until
-            gap = human.paced_delay(3.0, respect_hours=not interactive)
-            wait = self._last_post_ts + gap - time.time()
-            if wait > 0:
-                time.sleep(min(wait, 120.0))
-            self._last_post_ts = time.time()
+            self._pace_post_page()
             try:
-                result = DouyinClient().fetch_home(sec_uid, **kwargs)
+                result = DouyinClient(page_pacer=self._pace_post_page).fetch_home(
+                    sec_uid, **kwargs
+                )
             except DouyinError as exc:
                 if exc.code == "BAD_RESPONSE":
                     self._block_post_api(exc.message)

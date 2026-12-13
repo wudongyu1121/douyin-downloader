@@ -124,13 +124,24 @@ class HttpSession:
         self._cffi = None
         self._verify: str | bool = True
 
+        # import curl_cffi 时会执行 curl.py 里的 _default_cacert()，它调
+        # ssl.get_default_verify_paths()；PyInstaller 冻结环境里这一步会抛
+        # "returned a result with an error set"（打包版 OpenSSL 拿不到默认
+        # 证书路径），于是整个 curl_cffi 被判为不可用、静默回退 requests。
+        # 提前把证书复制到 ASCII 路径并写进环境变量：_default_cacert() 第 1 步
+        # 就直接返回该文件，不会再去碰那个会抛错的函数。
+        _ca = ascii_ca_bundle()
+        if _ca:
+            os.environ["CURL_CA_BUNDLE"] = _ca
+            os.environ["SSL_CERT_FILE"] = _ca
+
         try:
             from curl_cffi import requests as cffi_requests
 
             self._cffi = cffi_requests
             self._session = cffi_requests.Session(impersonate=impersonate)
             self.backend = f"curl_cffi/{impersonate}"
-            self._verify = ascii_ca_bundle() or True
+            self._verify = _ca or True
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "curl_cffi 不可用（%s），退回 requests：功能正常但 TLS 指纹仍是 Python 的，"

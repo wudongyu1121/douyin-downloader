@@ -752,7 +752,7 @@ class TaskManager:
         ]
         if not stale:
             return 0
-        self._log(f"{len(stale)} 条作品直链缺失或已过期，下载前先刷新直链…")
+        self._log(f"正在更新 {len(stale)} 条作品的播放地址…")
         return len(self._refresh_urls_for_items(stale))
 
     def _retry_forbidden(self, items: list[VideoItem]) -> None:

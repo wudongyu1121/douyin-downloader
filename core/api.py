@@ -670,6 +670,10 @@ class DouyinClient:
                 if empty_stop and soft_empty_streak >= empty_stop:
                     # 定向刷新不需要把空页扫到底：没命中的目标交给详情接口，
                     # 比再发几十次主页请求划算得多。
+                    # 必须标 stopped_early：这一页为止并不是"主页到底"，只是
+                    # 定向提前收工。漏标会让这 N 条被当成完整列表写进缓存，
+                    # 视频库拿去核对时把本地作品整批误判"网端失效"。
+                    result.stopped_early = True
                     logger.debug(
                         "主页定向刷新：连续 %d 页空页，已收 %d 条，停止翻页",
                         soft_empty_streak, len(result.videos),

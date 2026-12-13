@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import logging
 import os
 import random
 import subprocess
@@ -45,6 +46,8 @@ from core.cookiejar import has_uifid, parse_cookie
 from core.data_transfer import export_backup, import_backup, inspect_backup, relink_local_videos
 from core.models import ItemType, TaskStatus, VideoItem, is_non_video
 from core.task_manager import TaskEvent, TaskManager
+
+logger = logging.getLogger("douyin.downloader")
 
 # 视频库一次加载最多联网核对多少个账号。
 # 全选 200+ 账号时逐个拉主页 = 一台机器连刷 200 个主页，是最典型的脚本特征；
@@ -1735,7 +1738,25 @@ class MainWindow(QMainWindow):
             net_ok = False
             try:
                 remote_videos, net_ok = self.manager.fetch_account_videos(sec_uid)
-                if not net_ok:
+                # 双保险：接口自称拉到底却只回一小段（实测 14 条 vs 本地 169 条）。
+                # 用本地已下载数当硬证据——它不会被主页接口的假成功带偏。
+                # 账号真删光时 remote_videos 为空，走下面的 remote_empty_at 硬证据，
+                # 不受这里影响。
+                severe_gap = bool(
+                    net_ok and remote_videos and len(local_videos) >= 20
+                    and len(remote_videos) < len(local_videos) * 0.6
+                )
+                if severe_gap:
+                    net_ok = False
+                    logger.warning(
+                        "账号 %s 网端 %d 条远少于本地 %d 条（疑似假成功/截断），本次不判失效",
+                        sec_uid[:12], len(remote_videos), len(local_videos),
+                    )
+                    notes.append(
+                        f"{sec_uid[:8]}: 网端 {len(remote_videos)} 条远少于本地 "
+                        f"{len(local_videos)} 条，疑似接口截断，本次不判定失效"
+                    )
+                elif not net_ok:
                     # 风控/未拉完/空尾/冷却命中：网端结论不可信，本次不判失效。
                     notes.append(f"{sec_uid[:8]}: 网端未拉完/空尾/风控，本次不判定失效，按本地记录显示")
                 elif not remote_videos:

@@ -51,8 +51,11 @@ class TaskManager:
         self._downloader: Downloader | None = None
         self._stop_download = threading.Event()
         self.library = library
-        # 视频库按账号加载的短期缓存：{sec_uid: (time.time(), [VideoItem])}
-        self._video_cache: dict[str, tuple[float, list[VideoItem]]] = {}
+        # 视频库按账号加载的短期缓存：{sec_uid: (时间, [VideoItem], 是否完整列表)}
+        # 第 3 项是"这次把主页翻到底了"的凭据。补直链的定向拉取（want_ids /
+        # max_pages / empty_stop）只拿回最近一段，标 False，绝不能被视频库
+        # 核对当成完整网端列表——否则本地 169 条会被误判 154 条"网端失效"。
+        self._video_cache: dict[str, tuple[float, list[VideoItem], bool]] = {}
         # 正在运行的下载线程计数：>0 表示下载进行中（用于挂起视频库自动刷新，防风控）
         self._download_running = 0
         # 正在进行的检查计数（手动检查 / 空闲自动检测共用互斥，防止并发拉主页触发风控）
@@ -601,8 +604,13 @@ class TaskManager:
                 finally:
                     with self._lock:
                         self._detail_filling -= 1
-            self._video_cache[sec_uid] = (time.time(), list(result.videos))
-            if fresh and not result.incomplete:
+            # 定向补链的结果只是"最近一段"，不是完整主页列表。标 complete=False，
+            # 让视频库核对忽略这条缓存；持久化缓存同理，stopped_early 不写。
+            self._video_cache[sec_uid] = (
+                time.time(), list(result.videos),
+                not result.incomplete and not result.stopped_early,
+            )
+            if fresh and not result.incomplete and not result.stopped_early:
                 self._store_home_cache(sec_uid, result)
             time.sleep(human.human_delay(1.0, sigma=0.45, cap=3.5))
         return refreshed
@@ -1261,7 +1269,9 @@ class TaskManager:
             logger.info("账号 %s 处于风控冷却（还剩 %.0fs），跳过网端核对", sec_uid[:12], until - now)
             return [], False
         hit = self._video_cache.get(sec_uid)
-        if hit and now - hit[0] < 30:
+        # 只有"翻到底"的完整列表才能当网端核对结果。补直链等定向拉取写入的
+        # 部分列表（第 3 项为 False）必须忽略，否则 14 条会被当成账号全部作品。
+        if hit and now - hit[0] < 30 and (len(hit) < 3 or hit[2]):
             return list(hit[1]), True
         try:
             result = self._home_fetch(sec_uid, probe_size=False)
@@ -1276,6 +1286,19 @@ class TaskManager:
             {v.aweme_id: v.create_time for v in items if v.create_time}
         ):
             self._emit("downloaded_meta_updated", payload={"sec_uid": sec_uid})
+        # 严重失衡兜底：接口自称"拉到底"却只回了一小段（实测 14 条 vs 本地 169 条），
+        # 是接口假成功/截断的典型形态。此时绝不能据此把本地作品标失效——宁可本轮
+        # 不判，也不能重现 11-25 小敏 109 条整批误标。冷却避免每次开视频库都重翻。
+        if not result.incomplete:
+            known = self._known_count(sec_uid)
+            if known >= 20 and len(items) < known * 0.6:
+                self._fetch_cooldown[sec_uid] = now + self._fetch_cooldown_sec
+                logger.warning(
+                    "账号 %s 网端只返回 %d 条，远少于已知 %d 条（疑似假成功/截断），"
+                    "本轮不判失效并冷却 %.0fs",
+                    sec_uid[:12], len(items), known, self._fetch_cooldown_sec,
+                )
+                return items, False
         if result.incomplete:
             prev = self._known_count(sec_uid)
             if tail_result_accepted(result.tail_exhausted, len(items), prev):
@@ -1294,7 +1317,7 @@ class TaskManager:
             logger.warning("账号 %s 网端未拉完（%d 条），冷却 %.0fs 并保留旧缓存",
                            sec_uid[:12], len(items), self._fetch_cooldown_sec)
             return items, False
-        self._video_cache[sec_uid] = (now, items)
+        self._video_cache[sec_uid] = (now, items, True)
         self._store_home_cache(sec_uid, result)
         self._fetch_cooldown.pop(sec_uid, None)
         return items, True
@@ -1750,8 +1773,11 @@ class TaskManager:
                 try:
                     result = self._home_fetch(sec_uid, probe_size=False)
                     fresh = {v.aweme_id: v for v in result.videos if v.aweme_id and v.url}
-                    self._video_cache[sec_uid] = (time.time(), list(result.videos))
-                    if not result.incomplete:
+                    self._video_cache[sec_uid] = (
+                        time.time(), list(result.videos),
+                        not result.incomplete and not result.stopped_early,
+                    )
+                    if not result.incomplete and not result.stopped_early:
                         self._store_home_cache(sec_uid, result)
                     if result.nickname and not nickname:
                         nickname = result.nickname

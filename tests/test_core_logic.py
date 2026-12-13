@@ -336,4 +336,50 @@ finally:
 assert _hit2.url == "https://cdn.example/home-new" and not _detail_calls, "全命中不该调详情"
 print("[16] 主页未命中补详情 OK")
 
-print("\n全部通过（16/16）")
+# [17] 定向补链的部分结果不得当完整网端列表（2026-12-13 刘思琪 154 条被误标失效）
+_c10, _st10 = _fake_pages([0] * 4)
+_r10 = _c10.fetch_home("sec", want_ids={"zzz"}, max_pages=8, empty_stop=3)
+assert _st10["i"] == 3 and _r10.stopped_early, "空页预算提前停也要标 stopped_early"
+assert not _r10.incomplete, "定向空页预算不是故障"
+# 补链写入缓存：stopped_early=True 时第 3 项必须为 False
+_partial = _models.ParseResult(
+    item_type=ItemType.HOME_POSTS, key="sec",
+    videos=[VideoItem(aweme_id=f"x{i}", title="t") for i in range(14)],
+    stopped_early=True,
+)
+assert not (not _partial.incomplete and not _partial.stopped_early), "定向结果不该算完整列表"
+print("[17] 定向结果完整性标记 OK")
+
+# [18] fetch_account_videos：部分缓存忽略 + 严重失衡不判失效
+_tm2 = TaskManager.__new__(TaskManager)
+_tm2._lock = threading.RLock()
+_tm2._video_cache = {}
+_tm2._fetch_cooldown = {}
+_tm2._fetch_cooldown_sec = 120.0
+_tm2._home_cache = {}
+_tm2.library = _types.SimpleNamespace(backfill_download_create_times=lambda _m: 0)
+_tm2._emit = lambda *a, **k: None
+_tm2._post_api_blocked = lambda now=None: False
+_tm2._known_count = lambda sec: 169
+_tm2._store_home_cache = lambda *a, **k: None
+
+# 缓存命中但标 False（定向拉取的 14 条）→ 必须忽略缓存，走新鲜拉取
+_partial_items = [VideoItem(aweme_id=f"p{i}", title="p") for i in range(14)]
+_tm2._video_cache["sec"] = ( _tm_mod.time.time(), _partial_items, False)
+_full_items = [VideoItem(aweme_id=f"f{i}", title="f") for i in range(169)]
+_tm2._home_fetch = lambda sec, **kw: _models.ParseResult(
+    item_type=ItemType.HOME_POSTS, key=sec, videos=_full_items)
+_v, _ok = _tm2.fetch_account_videos("sec")
+assert _ok and len(_v) == 169, "部分缓存必须忽略并重新拉全量"
+
+# 接口假成功：完整响应只回 14 条，已知 169 → net_ok 必须 False
+_tm2._video_cache.clear()
+_tm2._home_fetch = lambda sec, **kw: _models.ParseResult(
+    item_type=ItemType.HOME_POSTS, key=sec,
+    videos=[VideoItem(aweme_id=f"s{i}", title="s") for i in range(14)])
+_v2, _ok2 = _tm2.fetch_account_videos("sec")
+assert not _ok2, "严重失衡（14 vs 169）不得判为可信网端结果"
+assert _tm2._fetch_cooldown.get("sec", 0) > _tm_mod.time.time(), "失衡应触发冷却"
+print("[18] 网端核对失衡保护 OK")
+
+print("\n全部通过（18/18）")

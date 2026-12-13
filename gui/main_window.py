@@ -86,6 +86,21 @@ _COLUMN_WIDTHS = {
     "library": [60, 320, 130, 90, 90, 80, 340],
 }
 
+# Windows 11 原生样式对"选中行"的绘制是**逐单元格**的：每个格子画一个圆角
+# 高亮块，块左缘再叠一条 2px 的选中指示竖线。整行选中时，这些竖线在每列左侧
+# 连成一排，看起来像"多出来的细竖线"（2026-12-13 用户反馈 + 真实窗口抓图复现：
+# x=55/255/345/430/515/600，2px 宽、15px 高，位置正好是各列文字起点）。
+# 给 ::item:selected 上样式后，选中项改由样式表代理绘制：竖线消失，高亮变成
+# 整格矩形；颜色写死浅灰蓝，焦点进/出、主/非活动窗口都是同一个样子，不闪。
+_TABLE_SELECTION_QSS = (
+    "QTableWidget::item:selected { background: #E8F0FE; color: #1F2329; }"
+)
+
+
+def apply_table_style(table: QTableWidget) -> None:
+    """统一三张表的外观（目前只有选中项绘制，见 _TABLE_SELECTION_QSS）。"""
+    table.setStyleSheet(_TABLE_SELECTION_QSS)
+
 
 def _column_settings() -> QSettings:
     """列宽配置放在便携数据目录，随程序/数据一起迁移。"""
@@ -354,6 +369,7 @@ class MainWindow(QMainWindow):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
+        apply_table_style(self.table)
         restore_column_widths(self.table, "download")  # 列宽可拖动，自动持久化
         lay.addWidget(self.table)
 
@@ -398,6 +414,7 @@ class MainWindow(QMainWindow):
         ])
         self.accounts_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.accounts_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        apply_table_style(self.accounts_table)
         # 账号库排序自己接管：Qt 内置排序无法把某一行固定在末尾，
         # 而「单视频（本地）」需要永远置底。点击表头 → 记录列/方向 → 重建表格。
         self._account_sort_col = -1          # -1 = 不排序，保持库内顺序
@@ -457,6 +474,7 @@ class MainWindow(QMainWindow):
         ])
         self.library_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.library_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        apply_table_style(self.library_table)
         # 分页渲染：排序放在数据层做（表格自排会打乱分页），表头点击由我们接管
         self.library_table.setSortingEnabled(False)
         self.library_table.verticalHeader().setVisible(False)

@@ -110,6 +110,7 @@ class ParseResult:
     soft_empty_pages: int = 0  # 合法空页（游标正常前进）累计页数，仅用于日志与诊断
     login_required: bool = False  # 接口回「需登录」引导（not_login_module），重试无用
     stopped_early: bool = False  # 撞见整页已见作品而提前停止（增量模式，不是拉完）
+    tail_exhausted: bool = False  # 低产出尾部保护命中：平台在该位置不再给数据（空尾）
 
     @property
     def group_name(self) -> str:
@@ -118,6 +119,21 @@ class ParseResult:
         if self.item_type == ItemType.MIX:
             return self.description or f"合集_{self.key[:8]}"
         return "单视频"
+
+
+def tail_result_accepted(tail_exhausted: bool, fetched: int, prev_count: int) -> bool:
+    """空尾是否应按"拉到底"处理（2026-12-13 实测口径）。
+
+    场景：小小敏 库内 118 条、网端 aweme_count 115，主页翻到第 16 页只有 108 条，
+    前 6 页给满 108 条后全是合法空页 —— 平台在这个位置就不再往下给了。旧行为把
+    它判成 incomplete，于是每次检查都报"未拉完"、冷却 120s，下次又从第 0 页重翻
+    一遍，永远补不上，还平白制造噪音。
+
+    判据：本次条数 **不高于**上次已知条数。真变多时仍按 incomplete 处理——那更
+    可能是被限流截断，不能当成到底。prev_count 为 0（首次、无缓存）时也不认，
+    没有"上次"可比，保守沿用旧行为。
+    """
+    return bool(tail_exhausted and prev_count > 0 and fetched <= prev_count)
 
 
 @dataclass

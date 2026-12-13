@@ -21,7 +21,8 @@ from .api import DouyinClient, DouyinError
 from .config import CONFIG_DIR, config
 from .downloader import Downloader
 from .library import REASON_PRIVATE, library
-from .models import DownloadTask, ItemType, ParseResult, TaskStatus, VideoItem, is_non_video
+from .models import (DownloadTask, ItemType, ParseResult, TaskStatus, VideoItem,
+                     is_non_video, tail_result_accepted)
 
 logger = logging.getLogger(__name__)
 
@@ -877,6 +878,8 @@ class TaskManager:
         incomplete = bool(result.incomplete or (result.login_required and not result.videos))
         fetched = len(result.videos)
         old_count = int(account.get("last_count") or 0)
+        # 与 check_account 同口径：空尾且本次不比上次多 = 网端就这些，不再报未拉完。
+        tail_done = tail_result_accepted(result.tail_exhausted, fetched, old_count)
         local_count = len(self.library.downloaded_for_account(sec_uid))
         # 与 check_account 同口径：保留网端"确认空"的硬证据供视频库标橙色失效。
         remote_empty_at = float(account.get("remote_empty_at") or 0)
@@ -929,7 +932,7 @@ class TaskManager:
             nickname=nickname,
             last_check_at=time.time(),
             last_count=final_count,
-            last_incomplete=incomplete,
+            last_incomplete=bool(incomplete and not tail_done),
             remote_empty_at=remote_empty_at,
             remote_image_count=remote_image_count,
             new_videos=new_videos,
@@ -1001,6 +1004,14 @@ class TaskManager:
         # 显示值不能小于本地已下载记录数。/aweme/post/ 假成功仍不能当总数。
         profile_count = client.fetch_profile_count(sec_uid, nickname)
         old_count = int(account.get("last_count") or 0)
+        # 空尾且本次不比上次多 → 按"拉到底"处理：只更新检查时间，不再挂着
+        # "未拉完"（平台在该位置就不再给更深的页了，反复重翻也补不上）。
+        # 注意：incomplete 仍参与下面的计数兜底，只是对外不再报未拉完。
+        tail_done = tail_result_accepted(result.tail_exhausted, len(result.videos), old_count)
+        report_incomplete = bool(incomplete and not tail_done)
+        if tail_done:
+            logger.info("账号 %s 空尾到底（本次 %d 条 ≤ 上次 %d 条），按拉到底处理，"
+                        "保留旧总数与缓存", sec_uid[:12], len(result.videos), old_count)
         # 网端明确"空"的硬证据（profile=0 且主页完整为空），供视频库标
         # 橙色「网端失效」；网端一旦重新有作品/降级不明就保留旧证据不清零。
         remote_empty_at = float(account.get("remote_empty_at") or 0)
@@ -1108,7 +1119,7 @@ class TaskManager:
             nickname=nickname,
             last_check_at=time.time(),
             last_count=final_count,
-            last_incomplete=incomplete,
+            last_incomplete=report_incomplete,
             remote_empty_at=remote_empty_at,
             remote_image_count=remote_image_count,
             new_videos=new_videos,
@@ -1123,7 +1134,7 @@ class TaskManager:
             "nickname": nickname,
             "new_count": len(new_videos),
             "last_count": final_count,
-            "last_incomplete": incomplete,
+            "last_incomplete": report_incomplete,
             "login_required": result.login_required,
             "new_videos": new_videos,
             "recovered": recovered,
@@ -1197,6 +1208,17 @@ class TaskManager:
 
     # ---------- 账号库：视频库按账号加载与勾选下载 ----------
 
+    def _known_count(self, sec_uid: str) -> int:
+        """该账号「上次已知」的作品条数：账号库 last_count 优先，退主页缓存条数。"""
+        try:
+            account = self.library.get_account(sec_uid) or {}
+        except Exception:  # noqa: BLE001
+            account = {}
+        prev = int(account.get("last_count") or 0)
+        if prev:
+            return prev
+        return len((self._home_cache.get(sec_uid) or {}).get("videos") or [])
+
     def fetch_account_videos(self, sec_uid: str) -> tuple[list[VideoItem], bool]:
         """拉取账号主页视频做网端核对。
 
@@ -1238,6 +1260,18 @@ class TaskManager:
         ):
             self._emit("downloaded_meta_updated", payload={"sec_uid": sec_uid})
         if result.incomplete:
+            prev = self._known_count(sec_uid)
+            if tail_result_accepted(result.tail_exhausted, len(items), prev):
+                # 空尾且不比上次多：平台在这个位置就不给了（实测前十来页给满、
+                # 之后全是合法空页），本次条数不是"漏拉"。按拉到底处理——
+                # 不冷却、不写 home_cache（否则会把已知 118 条覆盖成 108 条），
+                # 但仍返回 net_ok=False：网端列表比本地少时不足以证明作品"已删除"，
+                # 不能拿它去标失效（2026-11-25 小敏 109 条整批误标的教训）。
+                logger.info("账号 %s 空尾到底（本次 %d 条 ≤ 已知 %d 条），"
+                            "按拉到底处理，保留本地缓存",
+                            sec_uid[:12], len(items), prev)
+                self._fetch_cooldown.pop(sec_uid, None)
+                return items, False
             # 拉不全 = 网端不可信：冷却，且不覆盖完整缓存
             self._fetch_cooldown[sec_uid] = now + self._fetch_cooldown_sec
             logger.warning("账号 %s 网端未拉完（%d 条），冷却 %.0fs 并保留旧缓存",

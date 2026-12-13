@@ -1718,8 +1718,8 @@ class MainWindow(QMainWindow):
             try:
                 remote_videos, net_ok = self.manager.fetch_account_videos(sec_uid)
                 if not net_ok:
-                    # 风控/未拉完/冷却命中：网端结论不可信，本次不判失效。
-                    notes.append(f"{sec_uid[:8]}: 网端未拉完/风控，本次不判定失效，按本地记录显示")
+                    # 风控/未拉完/空尾/冷却命中：网端结论不可信，本次不判失效。
+                    notes.append(f"{sec_uid[:8]}: 网端未拉完/空尾/风控，本次不判定失效，按本地记录显示")
                 elif not remote_videos:
                     notes.append(f"{sec_uid[:8]}: 网端确认无作品，本地视频标注已失效")
                 elif len(remote_videos) < len(local_videos):

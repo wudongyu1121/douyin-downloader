@@ -540,6 +540,10 @@ class DouyinClient:
             if pages_fetched >= 10 and len(result.videos) < pages_fetched * 7:
                 result.incomplete = True
                 result.has_more = True
+                # tail_exhausted 与 incomplete 的区别：前者是"平台在这个位置不给
+                # 数据了"，后者还可能是限流截断。调用方按"本次是否比上次多"再判
+                # 一次，才不会把已经拉到的账号永远当"未拉完"反复重翻。
+                result.tail_exhausted = True
                 logger.warning(
                     "主页翻到第 %d 页仅 %d 条（平均 %.1f 条/页），判定进入空尾，停止翻页",
                     pages_fetched, len(result.videos), len(result.videos) / pages_fetched,

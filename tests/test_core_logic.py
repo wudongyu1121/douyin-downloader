@@ -13,6 +13,8 @@ from core.api import DouyinClient
 from core.config import config
 from core.downloader import Downloader, sanitize_filename
 from core.models import MAX_FILENAME_BYTES, ItemType, TaskStatus, VideoItem, is_non_video
+from core import models as _models
+from core.models import tail_result_accepted  # noqa: F401  空尾到底判定
 from core.sign import DouyinSigner
 from core.task_manager import TaskManager  # noqa: F401  仅验证可导入
 
@@ -255,4 +257,20 @@ assert _st8["i"] == 12 and not _r8.incomplete, "满产出账号应正常翻到�
 assert len(_r8.videos) == 216
 print("[14] 定向刷新与空尾保护 OK")
 
-print("\n全部通过（14/14）")
+# [15] 空尾到底的判定口径（2026-12-13 实测：小小敏 16 页 108 条，库内 118）
+# 真实数据形态：前 6 页各 18 条给满 108，之后全是合法空页。
+_c9, _st9 = _fake_pages([18] * 6 + [0] * 20)
+_r9 = _c9.fetch_home("sec")
+assert _st9["i"] == 16, f"应在第 16 页判空尾（10 页起判、平均 <7 条），实际 {_st9['i']}"
+assert len(_r9.videos) == 108
+assert _r9.incomplete and _r9.tail_exhausted, "空尾必须同时标 incomplete 与 tail_exhausted"
+assert _r9.has_more, "空尾要保留游标，别当拉到底写死"
+
+assert _models.tail_result_accepted(True, 108, 118), "不比上次多 → 按拉到底处理"
+assert _models.tail_result_accepted(True, 118, 118), "持平也算到底"
+assert not _models.tail_result_accepted(True, 130, 118), "变多了可能是被限流截断，仍报未拉完"
+assert not _models.tail_result_accepted(True, 108, 0), "没有上次可比时不认，保守走旧逻辑"
+assert not _models.tail_result_accepted(False, 90, 118), "非空尾（如限流截断）不受影响"
+print("[15] 空尾到底判定 OK")
+
+print("\n全部通过（15/15）")

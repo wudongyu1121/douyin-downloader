@@ -537,9 +537,10 @@ class TaskManager:
         """按账号批量重取直链，返回已换成新链的条目。
 
         主路径：主页列表接口，一个账号一次请求就能带回整页作品的直链。
-        兜底路径：主页列表接口返回 HTTP 200 空响应（接口维度限流）时，
-        逐条走详情接口取链——2026-12-09 实测详情接口此时仍然可用，
-        这比整批 403 失败对用户友好得多。
+        兜底路径：主页接口被限流/抛错，或作品不在前 8 页（定向刷新有页数上限）
+        而没命中时，逐条走详情接口取链——详情接口按 aweme_id 精确取，不依赖翻页。
+        2026-12-13 实测：缓存第 150 条的老作品，主页刷新 8 页也遇不到，
+        若不再走详情，就会拿着 4 天前签发的直链反复 403。
         """
         groups: dict[str, list[VideoItem]] = {}
         with self._lock:
@@ -558,7 +559,7 @@ class TaskManager:
             try:
                 if self._post_api_blocked():
                     # 限额窗口内直接走兜底，不再浪费一次必然失败的请求
-                    refreshed.extend(self._refresh_urls_by_detail(sec_uid, group))
+                    refreshed.extend(self._refresh_urls_by_detail(sec_uid, group, reason="主页接口限额中"))
                     continue
                 # 定向刷新：只补这几条直链，集齐即停；硬上限 8 页（约 144 条）、
                 # 连续 3 页空页即止，没命中的交给详情接口。
@@ -573,18 +574,33 @@ class TaskManager:
                 self._log(f"刷新直链失败（{sec_uid[:8]}）：{exc}")
                 if isinstance(exc, DouyinError) and exc.code == "BAD_RESPONSE":
                     self._block_post_api(str(exc))
-                refreshed.extend(self._refresh_urls_by_detail(sec_uid, group))
+                refreshed.extend(self._refresh_urls_by_detail(sec_uid, group, reason="主页接口异常"))
                 continue
             finally:
                 with self._lock:
                     self._detail_filling -= 1
             fresh = {v.aweme_id: v for v in result.videos if v.aweme_id and v.url}
+            hit_ids: set[str] = set()
             for item in group:
                 src = fresh.get(item.aweme_id)
                 if src and src.url:
                     item.url = src.url
                     item.cover_url = item.cover_url or src.cover_url
                     refreshed.append(item)
+                    if item.aweme_id:
+                        hit_ids.add(item.aweme_id)
+            # 主页正常返回但目标作品不在前 8 页（老作品/深页）时，上面一条也补不到。
+            # 原实现只有接口报错/限额才走详情，注释里承诺的「没命中交给详情」并未落地，
+            # 结果同一条 4 天前的直链被反复拿去下载、反复 403。这里按 id 精确补链。
+            missing = [i for i in group if i.aweme_id and i.aweme_id not in hit_ids]
+            if missing:
+                with self._lock:
+                    self._detail_filling += 1
+                try:
+                    refreshed.extend(self._refresh_urls_by_detail(sec_uid, missing, reason="主页前 8 页未命中"))
+                finally:
+                    with self._lock:
+                        self._detail_filling -= 1
             self._video_cache[sec_uid] = (time.time(), list(result.videos))
             if fresh and not result.incomplete:
                 self._store_home_cache(sec_uid, result)
@@ -716,7 +732,8 @@ class TaskManager:
                 self._block_post_api(f"连续 {self._post_empty_streak} 个账号主页空响应")
         return result
 
-    def _refresh_urls_by_detail(self, sec_uid: str, group: list[VideoItem]) -> list[VideoItem]:
+    def _refresh_urls_by_detail(self, sec_uid: str, group: list[VideoItem],
+                                reason: str = "主页未命中") -> list[VideoItem]:
         """兜底：逐条调详情接口取直链（带节流，避免把详情接口也打爆）。"""
         client = DouyinClient()
         out: list[VideoItem] = []
@@ -737,7 +754,7 @@ class TaskManager:
             item.cover_url = item.cover_url or src.cover_url
             out.append(item)
         if out:
-            self._log(f"主页接口受限，已用详情接口取回 {len(out)}/{len(group)} 条直链（{sec_uid[:8]}）")
+            self._log(f"已用详情接口取回 {len(out)}/{len(group)} 条播放地址（{reason}；{sec_uid[:8]}）")
         else:
             logger.warning("详情接口也未取到直链 %s（%d 条）", sec_uid[:12], len(group))
         return out

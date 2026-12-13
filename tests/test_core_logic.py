@@ -273,4 +273,67 @@ assert not _models.tail_result_accepted(True, 108, 0), "没有上次可比时不
 assert not _models.tail_result_accepted(False, 90, 118), "非空尾（如限流截断）不受影响"
 print("[15] 空尾到底判定 OK")
 
-print("\n全部通过（15/15）")
+# [16] 主页正常返回但目标作品不在前 8 页时，必须按 aweme_id 补走详情接口
+import threading  # noqa: E402
+import core.task_manager as _tm_mod  # noqa: E402
+
+_tm = TaskManager.__new__(TaskManager)
+_tm._lock = threading.RLock()
+_tm._detail_filling = 0
+_tm._video_cache = {}
+_tm._post_api_blocked = lambda: False
+_tm._store_home_cache = lambda *a, **k: None
+_tm._log = lambda *a, **k: None
+_tm._block_post_api = lambda *a, **k: None
+_tm.tasks = {"t1": _types.SimpleNamespace(
+    parse_result=_types.SimpleNamespace(key="sec"))}
+_detail_calls = []
+
+
+def _fake_detail(sec_uid, group, reason=""):
+    _detail_calls.append((sec_uid, [i.aweme_id for i in group], reason))
+    for i in group:
+        i.url = "https://cdn.example/detail-new"
+    return list(group)
+
+
+_tm._refresh_urls_by_detail = _fake_detail
+
+_hit = VideoItem(aweme_id="hit", title="h", url="https://cdn.example/home-new")
+_deep = VideoItem(aweme_id="deep", title="d", url="https://cdn.example/old")
+for _i in (_hit, _deep):
+    _i.task_id = "t1"
+
+# 主页只带回 hit；deep 位于缓存第 150 条（约第 9 页），超出 8 页上限
+_tm._home_fetch = lambda sec, **kw: _models.ParseResult(
+    item_type=ItemType.HOME_POSTS, key=sec,
+    videos=[VideoItem(aweme_id="hit", title="h", url="https://cdn.example/home-new")])
+
+_orig_sleep = _tm_mod.time.sleep
+_tm_mod.time.sleep = lambda *_a, **_k: None
+try:
+    _got = _tm._refresh_urls_for_items([_hit, _deep])
+finally:
+    _tm_mod.time.sleep = _orig_sleep
+
+assert [i.aweme_id for i in _got] == ["hit", "deep"], "主页命中与详情补链都应返回"
+assert _hit.url == "https://cdn.example/home-new"
+assert _deep.url == "https://cdn.example/detail-new", "深页作品必须走详情换链"
+assert len(_detail_calls) == 1 and _detail_calls[0][1] == ["deep"], "详情只补未命中的那条"
+assert "未命中" in _detail_calls[0][2]
+assert _tm._detail_filling == 0, "计数必须归零，否则视频库核对会被永久跳过"
+
+# 全部命中时不应多打详情接口
+_detail_calls.clear()
+_hit2 = VideoItem(aweme_id="hit", title="h", url="https://cdn.example/old")
+_hit2.task_id = "t1"
+_orig_sleep = _tm_mod.time.sleep
+_tm_mod.time.sleep = lambda *_a, **_k: None
+try:
+    _tm._refresh_urls_for_items([_hit2])
+finally:
+    _tm_mod.time.sleep = _orig_sleep
+assert _hit2.url == "https://cdn.example/home-new" and not _detail_calls, "全命中不该调详情"
+print("[16] 主页未命中补详情 OK")
+
+print("\n全部通过（16/16）")

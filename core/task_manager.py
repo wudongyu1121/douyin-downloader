@@ -892,7 +892,10 @@ class TaskManager:
         nickname = (result.nickname or "").strip()
         old_nick = (account or {}).get("nickname") or ""
         if not nickname:
-            nickname = old_nick
+            # 昵称取不到（账号已注销/接口降级）时保留旧名；旧名也空则用占位名。
+            # 绝不能用空串覆盖：否则账号表只能靠显示层兜底「用户_MS4wLjAB」，
+            # 库里 nickname 为空，后续每次 profile 校验都判降级、永远补不上信息。
+            nickname = old_nick or f"用户_{sec_uid[:8]}"
 
         # 账号不存在就先收藏（解析即收藏），昵称取解析到的真实名。
         if not account:
@@ -1025,7 +1028,7 @@ class TaskManager:
                 "recovered": 0,
                 "skipped_blocked": True,
             }
-        nickname = result.nickname or account.get("nickname", "")
+        nickname = result.nickname or account.get("nickname", "") or f"用户_{sec_uid[:8]}"
         # 需登录且一条都没拉到 = 等价于"未拉完"：保留历史总数，绝不能把 0 写回去
         incomplete = result.incomplete or (result.login_required and not result.videos)
         # stopped_early：撞见已见作品主动停，不是失败。它拉到的只是"最近一段"，

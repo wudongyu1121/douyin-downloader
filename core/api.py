@@ -407,11 +407,12 @@ class DouyinClient:
 
     # ---------- 数据获取 ----------
 
-    def fetch_profile_count(self, sec_user_id: str, expect_nickname: str = "") -> int | None:
-        """读取账号当前真实作品总数（aweme_count）。
+    def fetch_profile(self, sec_user_id: str, expect_nickname: str = "") -> dict:
+        """读取账号资料：作品总数（aweme_count）、抖音号（unique_id）、昵称。
 
-        走已签名的 /user/profile/other/ 轻量接口。返回 None 表示接口降级/
-        读取失败/账号易主；返回 0 表示账号确实没有公开作品——两者含义不同。
+        走已签名的 /user/profile/other/ 轻量接口。返回 dict：
+          {"ok": bool, "aweme_count": int|None, "unique_id": str, "nickname": str}
+        ok=False 表示接口降级/读取失败/账号易主，调用方不应采信任何字段。
 
         关键假 0 识别：
         - user.nickname 为空/纯数字串 → 接口降级
@@ -426,12 +427,12 @@ class DouyinClient:
                 "publish_video_strategy_type": 2,
             })
             if data.get("status_code") != 0:
-                return None
+                return {"ok": False, "aweme_count": None, "unique_id": "", "nickname": ""}
             user = data.get("user") or {}
             nickname = (user.get("nickname") or "").strip()
             # 降级响应：昵称缺失或纯数字串（如 W568486058aa 是随机串，非真昵称）
             if not nickname or nickname.isdigit():
-                return None
+                return {"ok": False, "aweme_count": None, "unique_id": "", "nickname": nickname}
             # 昵称合理性：与实际昵称差异过大视为账号易主/失效
             if expect_nickname:
                 expect = (expect_nickname or "").strip()
@@ -450,16 +451,29 @@ class DouyinClient:
                         "作品总数读取：昵称不符（库=%r 网=%r），判定账号易主/失效 %s",
                         expect, nickname, sec_user_id[:12],
                     )
-                    return None
+                    return {"ok": False, "aweme_count": None, "unique_id": "", "nickname": nickname}
                 if placeholder and expect != nickname:
                     logger.info("作品总数读取：库中昵称是占位名 %r，网端为 %r，按同一账号处理",
                                 expect, nickname)
             if "aweme_count" not in user:
-                return None
-            return int(user.get("aweme_count") or 0)
+                return {"ok": False, "aweme_count": None, "unique_id": "", "nickname": nickname}
+            return {
+                "ok": True,
+                "aweme_count": int(user.get("aweme_count") or 0),
+                "unique_id": str(user.get("unique_id") or "").strip(),
+                "nickname": nickname,
+            }
         except Exception as exc:  # noqa: BLE001
-            logger.warning("读取作品总数失败 %s: %s", sec_user_id[:12], exc)
-            return None
+            logger.warning("读取账号资料失败 %s: %s", sec_user_id[:12], exc)
+            return {"ok": False, "aweme_count": None, "unique_id": "", "nickname": ""}
+
+    def fetch_profile_count(self, sec_user_id: str, expect_nickname: str = "") -> int | None:
+        """读取账号当前真实作品总数（aweme_count）；降级/失败/易主返回 None。
+
+        兼容旧调用，内部复用 fetch_profile()，与抖音号补全共用同一套降级判定。
+        """
+        info = self.fetch_profile(sec_user_id, expect_nickname)
+        return info["aweme_count"] if info["ok"] else None
 
     def fetch_home(self, sec_user_id: str, max_cursor: int = 0, limit: int | None = None,
                    probe_size: bool = True, stop_on_seen: set[str] | None = None,

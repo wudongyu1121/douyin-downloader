@@ -533,13 +533,18 @@ class LibraryStore:
 
     # ---------- 账号库 ----------
 
-    def add_account(self, sec_uid: str, nickname: str = "") -> bool:
-        """收藏账号；返回是否新增（已存在返回 False）。"""
+    def add_account(self, sec_uid: str, nickname: str = "", unique_id: str = "") -> bool:
+        """收藏账号；返回是否新增（已存在返回 False）。
+
+        ``unique_id`` 是抖音号（如 O3O4560）。它可被账号主人修改、旧号释放后
+        可被抢注，所以只能当二级索引/展示字段，不能替代 sec_uid 当主键。
+        """
         with self._lock:
             if sec_uid in self._data["accounts"]:
                 return False
             self._data["accounts"][sec_uid] = {
                 "nickname": nickname or f"用户_{sec_uid[:8]}",
+                "unique_id": (unique_id or "").strip(),
                 "added_at": time.time(),
                 "last_check_at": 0,
                 "last_count": 0,

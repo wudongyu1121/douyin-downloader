@@ -910,8 +910,13 @@ class TaskManager:
         remote_empty_at = float(account.get("remote_empty_at") or 0)
 
         profile_count = None
+        unique_id = ""
         if nickname and not nickname.isdigit():
-            profile_count = client.fetch_profile_count(sec_uid, nickname)
+            # 顺带取抖音号（unique_id）：profile 接口本来就返回，不多发请求。
+            prof = client.fetch_profile(sec_uid, nickname)
+            if prof.get("ok"):
+                profile_count = prof.get("aweme_count")
+                unique_id = prof.get("unique_id") or ""
         if profile_count is not None and profile_count > 0:
             final_count = profile_count
             remote_empty_at = 0.0  # 网端恢复有作品，撤销旧失效证据
@@ -952,8 +957,7 @@ class TaskManager:
         fresh_ids = [v.aweme_id for v in result.videos if v.aweme_id]
         merged_seen = list(dict.fromkeys(fresh_ids + list(account.get("seen_video_ids") or [])))[:800]
 
-        self.library.update_account(
-            sec_uid,
+        updates = dict(
             nickname=nickname,
             last_check_at=time.time(),
             last_count=final_count,
@@ -963,6 +967,10 @@ class TaskManager:
             new_videos=new_videos,
             seen_video_ids=merged_seen,
         )
+        # 只在真的取到时才写，避免接口降级把已有抖音号清空。
+        if unique_id:
+            updates["unique_id"] = unique_id
+        self.library.update_account(sec_uid, **updates)
         self._emit("accounts_updated", payload=self.library.all_accounts())
 
     def check_account(self, sec_uid: str, limit: int | None = None) -> dict:
@@ -1027,7 +1035,12 @@ class TaskManager:
         # 作品总数取网端当前真实数，但**本地已有的作品是硬下限**：
         # 网端删光/私密时本地还留着视频，账号库显示 0 是错的（用户口径），
         # 显示值不能小于本地已下载记录数。/aweme/post/ 假成功仍不能当总数。
-        profile_count = client.fetch_profile_count(sec_uid, nickname)
+        profile_count = None
+        unique_id = ""
+        prof = client.fetch_profile(sec_uid, nickname)
+        if prof.get("ok"):
+            profile_count = prof.get("aweme_count")
+            unique_id = prof.get("unique_id") or ""
         old_count = int(account.get("last_count") or 0)
         # 空尾且本次不比上次多 → 按"拉到底"处理：只更新检查时间，不再挂着
         # "未拉完"（平台在该位置就不再给更深的页了，反复重翻也补不上）。
@@ -1139,8 +1152,7 @@ class TaskManager:
         fresh_ids = [v.aweme_id for v in result.videos if v.aweme_id]
         merged_seen = list(dict.fromkeys(fresh_ids + list(account.get("seen_video_ids") or [])))[:800]
 
-        self.library.update_account(
-            sec_uid,
+        updates = dict(
             nickname=nickname,
             last_check_at=time.time(),
             last_count=final_count,
@@ -1150,6 +1162,10 @@ class TaskManager:
             new_videos=new_videos,
             seen_video_ids=merged_seen,
         )
+        # 抖音号（unique_id）只在真取到时写，避免接口降级把已有值清空。
+        if unique_id:
+            updates["unique_id"] = unique_id
+        self.library.update_account(sec_uid, **updates)
         if non_video_marked or recovered:
             # 新标记的图文已从 new_videos 剔除、恢复的私密已补回：立刻同步视频库，
             # 不必等用户手动刷新。
@@ -1176,6 +1192,68 @@ class TaskManager:
         self._manual_busy_until = time.time() + 60
         thread = threading.Thread(target=self._check_worker, args=(list(sec_uids),), daemon=True)
         thread.start()
+
+    # ---------- 账号库：批量补全抖音号（unique_id） ----------
+
+    def backfill_unique_ids(self) -> None:
+        """后台为缺抖音号的账号补全 unique_id。
+
+        只打轻量 profile 接口（每号 1 次请求），不拉主页，所以比"检查全部"快得多。
+        已补到的跳过 → 可中断、可续跑，重复点不会重复消耗请求。
+        """
+        self._manual_busy_until = time.time() + 60
+        thread = threading.Thread(target=self._backfill_uid_worker, daemon=True)
+        thread.start()
+
+    def _backfill_uid_worker(self) -> None:
+        with self._lock:
+            if self._checking > 0:
+                self._log("已有检查/补全任务进行中，本次跳过（避免并发请求触发风控）")
+                return
+            self._checking += 1
+        try:
+            todo = [
+                (uid, acc) for uid, acc in self.library.all_accounts()
+                if not uid.startswith("local:") and not acc.get("local_only")
+                and not (acc.get("unique_id") or "").strip()
+            ]
+            if not todo:
+                self._log("全部账号都已有抖音号，无需补全")
+                self._emit("unique_id_backfill_done", message="无需补全")
+                return
+            self._log(f"开始补全抖音号：{len(todo)} 个账号待补…")
+            random.shuffle(todo)  # 不按固定顺序访问，降低遍历特征
+            ok = empty = fail = 0
+            client = DouyinClient()
+            for idx, (sec_uid, acc) in enumerate(todo):
+                nickname = str(acc.get("nickname") or "")
+                try:
+                    prof = client.fetch_profile(sec_uid, nickname)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("补全抖音号失败 %s: %s", sec_uid[:12], exc)
+                    prof = {"ok": False}
+                if prof.get("ok") and prof.get("unique_id"):
+                    self.library.update_account(sec_uid, unique_id=prof["unique_id"])
+                    ok += 1
+                    self._log(f"补全抖音号 {idx + 1}/{len(todo)}：{nickname} -> {prof['unique_id']}")
+                    self._emit("accounts_updated", payload=self.library.all_accounts())
+                elif prof.get("ok"):
+                    # 取到了资料但这个号本来就没设抖音号（抖音允许仅用昵称/手机号）
+                    empty += 1
+                    self._log(f"补全抖音号 {idx + 1}/{len(todo)}：{nickname} 未设置抖音号")
+                else:
+                    fail += 1
+                    self._log(f"补全抖音号 {idx + 1}/{len(todo)}：{nickname} 接口降级，稍后重试")
+                if idx < len(todo) - 1:
+                    interactive = time.time() < self._manual_busy_until
+                    gap = human.paced_delay(2.5, respect_hours=not interactive)
+                    time.sleep(gap)
+            msg = f"补全完成：成功 {ok}，无抖音号 {empty}，失败 {fail}"
+            self._log(msg)
+            self._emit("unique_id_backfill_done", message=msg)
+        finally:
+            with self._lock:
+                self._checking -= 1
 
     def _check_worker(self, sec_uids: list[str] | None = None) -> None:
         with self._lock:

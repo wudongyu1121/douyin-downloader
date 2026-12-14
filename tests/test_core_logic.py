@@ -389,4 +389,48 @@ assert not _ok3, "空列表缓存不得判可信（否则 GUI 会把本地作品
 assert "sec" not in _tm2._video_cache, "失衡缓存应被丢弃，不能反复命中"
 print("[18] 网端核对失衡保护 OK")
 
-print("\n全部通过（18/18）")
+# [19] profile 接口返回抖音号（unique_id）：只在 ok=True 时才可采信
+_client19 = DouyinClient.__new__(DouyinClient)
+_client19._get_json = lambda *a, **k: {
+    "status_code": 0,
+    "user": {"nickname": "·西柚", "aweme_count": 15, "unique_id": "O3O4560"},
+}
+_info19 = _client19.fetch_profile("MS4wLjABAAAA_test", "·西柚")
+assert _info19["ok"], "正常响应必须 ok"
+assert _info19["unique_id"] == "O3O4560", _info19
+assert _info19["aweme_count"] == 15
+assert _client19.fetch_profile_count("MS4wLjABAAAA_test", "·西柚") == 15, "旧接口须兼容"
+
+# 账号易主/降级：昵称完全不符 → 不采信，unique_id 必须为空
+_client19._get_json = lambda *a, **k: {
+    "status_code": 0,
+    "user": {"nickname": "W568486058aa", "aweme_count": 3, "unique_id": "zzz"},
+}
+_bad19 = _client19.fetch_profile("MS4wLjABAAAA_test", "·西柚")
+assert not _bad19["ok"] and _bad19["unique_id"] == "", "降级响应不得采信抖音号"
+print("[19] profile 返回抖音号 OK")
+
+# [20] 抖音号入库：add_account / update_account 持久化 unique_id，且不破坏老数据
+import json as _json
+import tempfile as _tf
+import pathlib as _pathlib
+from core.library import LibraryStore
+
+_tmpdir = _tf.mkdtemp(prefix="libtest_")
+_libpath = _pathlib.Path(_tmpdir) / "library.json"
+_lib = LibraryStore(_libpath)
+assert _lib.add_account("sec_a", "·西柚", unique_id="O3O4560")
+_lib.update_account("sec_a", last_count=15)
+assert (_lib.get_account("sec_a") or {}).get("unique_id") == "O3O4560"
+# 老账号（升级前没有该字段）：补写后老字段不丢
+assert _lib.add_account("sec_b", "老账号")
+assert "unique_id" in (_lib.get_account("sec_b") or {}), "新账号应带空 unique_id 字段"
+_lib.update_account("sec_b", unique_id="ABC123")
+acc_b = _lib.get_account("sec_b") or {}
+assert acc_b["unique_id"] == "ABC123" and acc_b["nickname"] == "老账号"
+# 落盘后可重新读到
+_reloaded = LibraryStore(_libpath)
+assert (_reloaded.get_account("sec_a") or {}).get("unique_id") == "O3O4560"
+print("[20] 抖音号入库 OK")
+
+print("\n全部通过（20/20）")

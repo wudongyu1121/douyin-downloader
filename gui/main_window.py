@@ -484,7 +484,7 @@ class MainWindow(QMainWindow):
         check_all_acc_btn = QPushButton("勾选全部")
         uncheck_all_acc_btn = QPushButton("清空勾选")
         self.fav_btn.clicked.connect(self._fav_current_account)
-        self.check_accounts_btn.clicked.connect(self.manager.check_all_accounts)
+        self.check_accounts_btn.clicked.connect(self._check_all_accounts)
         check_checked_btn.clicked.connect(self._check_checked_accounts)
         backfill_uid_btn.setToolTip(
             "补全账号资料：抖音号、粉丝、获赞、IP 属地。\n"
@@ -2868,6 +2868,15 @@ class MainWindow(QMainWindow):
         task_ids = sorted({tid for tid, _ in checked})
         self.manager.start_download(task_ids)
         self._log(f"开始下载 {len(checked)} 条视频（{len(task_ids)} 个任务）")
+
+    def _check_all_accounts(self) -> None:
+        """「检查全部」：跳过已注销/被重置的账号。
+
+        注意必须经这一层转发：QPushButton.clicked 会带一个 checked(bool)，
+        直接连到 check_all_accounts(skip_dead=True) 会把 False 塞进 skip_dead，
+        死号就又回到批量检查里了。
+        """
+        self.manager.check_all_accounts(skip_dead=True)
 
     def _on_auto_download_toggled(self, on: bool) -> None:
         """自动下载开关：同步到 manager 并持久化，重启后保持上次选择。"""

@@ -69,6 +69,9 @@ class TaskManager:
         # 空闲自动检测守护线程
         self._auto_check_stop = threading.Event()
         self._auto_check_thread: threading.Thread | None = None
+        # 自动下载开关：检查发现新作品后是否自动拉取并开始下载（默认关，
+        # 保持"先看再下"的默认行为；开关状态由界面持久化）
+        self.auto_download = False
         # 账号主页作品列表持久化缓存（便携数据目录内，秒开渲染 + 后台异步刷新）
         self._home_cache_file = Path(CONFIG_DIR) / "home_cache.json"
         self._home_cache: dict = self._load_home_cache()
@@ -983,8 +986,12 @@ class TaskManager:
             seen_video_ids=merged_seen,
         )
         # 只在真的取到时才写，避免接口降级把已有抖音号清空。
-        if unique_id:
-            updates["unique_id"] = unique_id
+        updates.update(self._unique_id_updates(prof))
+        # 注销/重置号：落持久标记，UI 与补全清单据此跳过
+        updates.update(self._profile_state_updates(prof))
+        # 反向：曾标记过、这次能正常取到资料 → 说明号恢复了，清掉标记重新纳入检测
+        if prof.get("ok") and (account.get("profile_state") or "").strip():
+            updates.update(profile_state="", profile_state_msg="", profile_state_at=0)
         # 粉丝/获赞/IP 属地/数字 uid：与作品数同一次请求顺带带回
         updates.update(self._profile_stats(prof))
         self.library.update_account(sec_uid, **updates)
@@ -1179,9 +1186,10 @@ class TaskManager:
             new_videos=new_videos,
             seen_video_ids=merged_seen,
         )
-        # 抖音号（unique_id）只在真取到时写，避免接口降级把已有值清空。
-        if unique_id:
-            updates["unique_id"] = unique_id
+        # 抖音号只在真取到时写，避免接口降级把已有值清空（含数字短ID的情况）。
+        updates.update(self._unique_id_updates(prof))
+        # 注销/重置号：落持久标记，避免下次检查又把本地作品判成"网端失效"
+        updates.update(self._profile_state_updates(prof))
         # 粉丝/获赞/IP 属地/数字 uid：与作品数同一次请求顺带带回。
         # 同时记「主页作品数变化」——注意只跟上次的 profile 值比，不能拿
         # 统计口径里的 total（含本地/失效）当基准，否则每次都会误报掉粉掉作品。
@@ -1210,16 +1218,32 @@ class TaskManager:
             "recovered": recovered,
         }
 
-    def check_all_accounts(self) -> None:
-        """后台遍历全部收藏账号检查新作品。"""
+    # 已确认"号没了"的状态：自动检测与批量检查都跳过，只有手动勾选复查才碰
+    DEAD_STATES = ("deleted", "reset")
+
+    @classmethod
+    def filter_dead(cls, accounts: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
+        """剔掉已注销/被平台重置的账号（这些号拉主页必然失败，只是白烧请求）。"""
+        return [(uid, acc) for uid, acc in accounts
+                if (acc.get("profile_state") or "").strip() not in cls.DEAD_STATES]
+
+    def check_all_accounts(self, skip_dead: bool = True) -> None:
+        """后台遍历全部收藏账号检查新作品。
+
+        skip_dead=True 时跳过已标记注销/被平台重置的账号——这类号每次拉主页
+        都只会失败，白白消耗请求还可能加剧风控；需要复查时手动勾选走
+        check_selected_accounts（skip_dead=False）。
+        """
         self._manual_busy_until = time.time() + 60
-        thread = threading.Thread(target=self._check_worker, args=(None,), daemon=True)
+        thread = threading.Thread(target=self._check_worker, args=(None, skip_dead), daemon=True)
         thread.start()
 
     def check_selected_accounts(self, sec_uids: list[str]) -> None:
-        """后台只检查指定勾选的账号。"""
+        """后台只检查指定勾选的账号（手动指定一律照检，含已注销/被重置的号）。"""
         self._manual_busy_until = time.time() + 60
-        thread = threading.Thread(target=self._check_worker, args=(list(sec_uids),), daemon=True)
+        thread = threading.Thread(
+            target=self._check_worker, args=(list(sec_uids), False), daemon=True
+        )
         thread.start()
 
     # ---------- 账号库：批量补全抖音号（unique_id） ----------
@@ -1247,6 +1271,8 @@ class TaskManager:
                 # 抖音号缺失，或粉丝数从未取过（升级前入库的老账号）都算待补
                 and (not (acc.get("unique_id") or "").strip()
                      or acc.get("follower_count") is None)
+                # 已确认注销/被重置的号不重复烧请求（重试也不会变）
+                and acc.get("profile_state") not in ("deleted", "reset")
             ]
             if not todo:
                 self._log("全部账号的抖音号与主页数据都已齐全，无需补全")
@@ -1254,7 +1280,7 @@ class TaskManager:
                 return
             self._log(f"开始补全账号资料（抖音号/粉丝/获赞/IP属地）：{len(todo)} 个账号待补…")
             random.shuffle(todo)  # 不按固定顺序访问，降低遍历特征
-            ok = empty = fail = 0
+            ok = empty = fail = gone_n = 0
             client = DouyinClient()
             for idx, (sec_uid, acc) in enumerate(todo):
                 nickname = str(acc.get("nickname") or "")
@@ -1265,11 +1291,11 @@ class TaskManager:
                     prof = {"ok": False}
                 if prof.get("ok"):
                     updates = self._profile_stats(prof)
+                    id_updates = self._unique_id_updates(prof)
+                    updates.update(id_updates)
                     uid_val = (prof.get("unique_id") or "").strip()
-                    if uid_val:
-                        updates["unique_id"] = uid_val
-                    else:
-                        # 取到了资料但这个号本来就没设抖音号（抖音允许仅用昵称/手机号）
+                    if not (id_updates.get("unique_id") or id_updates.get("short_id")):
+                        # 取到了资料但这个号两个号都没有（抖音允许仅用昵称/手机号）
                         empty += 1
                     if updates:
                         self.library.update_account(sec_uid, **updates)
@@ -1280,32 +1306,46 @@ class TaskManager:
                     self._log(f"补全资料 {idx + 1}/{len(todo)}：{nickname} -> "
                               f"抖音号 {uid_val or '未设置'}，粉丝 {fans_txt}")
                 else:
-                    fail += 1
-                    self._log(f"补全资料 {idx + 1}/{len(todo)}：{nickname} 接口降级，稍后重试")
+                    gone = self._profile_state_updates(prof)
+                    if gone:
+                        # 注销/重置是确定性结论，落标记后不再进待补清单
+                        self.library.update_account(sec_uid, **gone)
+                        self._emit("accounts_updated", payload=self.library.all_accounts())
+                        gone_n += 1
+                        what = ("已注销" if gone["profile_state"] == "deleted"
+                                else "账号被平台重置")
+                        self._log(f"补全资料 {idx + 1}/{len(todo)}：{nickname} {what}，"
+                                  f"已标记，不再重试")
+                    else:
+                        fail += 1
+                        self._log(f"补全资料 {idx + 1}/{len(todo)}：{nickname} 接口降级，稍后重试")
                 if idx < len(todo) - 1:
                     interactive = time.time() < self._manual_busy_until
                     gap = human.paced_delay(2.5, respect_hours=not interactive)
                     time.sleep(gap)
-            msg = f"补全完成：成功 {ok}（其中无抖音号 {empty}），失败 {fail}"
+            msg = (f"补全完成：成功 {ok}（其中无抖音号 {empty}），"
+                   f"已注销/被重置 {gone_n}，临时失败 {fail}")
             self._log(msg)
             self._emit("unique_id_backfill_done", message=msg)
         finally:
             with self._lock:
                 self._checking -= 1
 
-    def _check_worker(self, sec_uids: list[str] | None = None) -> None:
+    def _check_worker(self, sec_uids: list[str] | None = None,
+                      skip_dead: bool = False) -> None:
         with self._lock:
             if self._checking > 0:
                 self._log("已有检查任务进行中，本次检查跳过（避免并发拉主页触发风控）")
                 return
             self._checking += 1
         try:
-            self._check_worker_inner(sec_uids)
+            self._check_worker_inner(sec_uids, skip_dead)
         finally:
             with self._lock:
                 self._checking -= 1
 
-    def _check_worker_inner(self, sec_uids: list[str] | None = None) -> None:
+    def _check_worker_inner(self, sec_uids: list[str] | None = None,
+                            skip_dead: bool = False) -> None:
         accounts = [
             (uid, acc) for uid, acc in self.library.all_accounts()
             if not uid.startswith("local:") and not acc.get("local_only")
@@ -1313,6 +1353,14 @@ class TaskManager:
         if sec_uids is not None:
             uid_set = set(sec_uids)
             accounts = [(uid, acc) for uid, acc in accounts if uid in uid_set]
+        skipped_dead = 0
+        if skip_dead:
+            kept = self.filter_dead(accounts)
+            skipped_dead = len(accounts) - len(kept)
+            accounts = kept
+        if skipped_dead:
+            self._log(f"已跳过 {skipped_dead} 个已注销/被平台重置的账号"
+                      "（如需复查，勾选后点「检查勾选」）")
         if not accounts:
             self._log("请先勾选要检查的账号")
             self._emit("check_done", message="未勾选账号")
@@ -1322,10 +1370,13 @@ class TaskManager:
         # 写在请求日志里。真人翻关注列表不会按加入时间精确排队。
         random.shuffle(accounts)
         total_new = 0
+        pending_download: list[str] = []
         for idx, (sec_uid, _acc) in enumerate(accounts):
             try:
                 info = self.check_account(sec_uid)
                 total_new += info["new_count"]
+                if info["new_count"] and self.auto_download:
+                    pending_download.append(sec_uid)
                 self._log(
                     f"账号[{info['nickname']}]：新作品 {info['new_count']} 条"
                     + ("" if info["new_count"] else "（无）")
@@ -1344,6 +1395,38 @@ class TaskManager:
                 time.sleep(gap)
         self._log(f"检查完成，共发现 {total_new} 条新作品")
         self._emit("check_done", message=f"检查完成，新作品 {total_new} 条")
+        # 自动下载放在检查全部结束之后：检查期间不再并发拉主页，避免叠加风控；
+        # 下载与检查串行，慢一点但稳。
+        if pending_download and self.auto_download:
+            self._auto_download_serial(pending_download)
+
+    def set_auto_download(self, on: bool) -> None:
+        """开关自动下载：检查发现新作品 → 拉详情 → 加入下载列表并立即开始。"""
+        self.auto_download = bool(on)
+        self._log("自动下载已开启：检查发现新作品后会自动开始下载"
+                  if self.auto_download else "自动下载已关闭：新作品只加入下载列表")
+
+    def _auto_download_serial(self, sec_uids: list[str]) -> None:
+        """串行处理"检查出了新作品"的账号：一个下完再下一个，不并发。"""
+        self._log(f"自动下载：{len(sec_uids)} 个账号有新作品，逐个拉取并下载")
+        for i, sec_uid in enumerate(sec_uids, 1):
+            if not self.auto_download:
+                self._log("自动下载已关闭，剩余账号不再自动下载")
+                return
+            label = self._acc_label(sec_uid)
+            self._log(f"自动下载 {i}/{len(sec_uids)}：{label}")
+            try:
+                # 刚检查过，主页数据在 30s 缓存里，这一步通常不再发请求
+                self._download_new_worker(sec_uid, auto_start=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("auto download error")
+                self._log(f"自动下载[{label}]失败：{type(exc).__name__}: {exc}")
+                continue
+            # 等这一轮下载收尾再处理下一个账号（上限 30 分钟，避免卡死）
+            deadline = time.time() + 1800
+            time.sleep(2)
+            while self._download_running > 0 and time.time() < deadline:
+                time.sleep(3)
 
     # ---------- 账号库：下载新作品 ----------
 
@@ -1359,6 +1442,43 @@ class TaskManager:
         if prev:
             return prev
         return len((self._home_cache.get(sec_uid) or {}).get("videos") or [])
+
+    @staticmethod
+    def _profile_state_updates(prof: dict) -> dict:
+        """把"这个号已经没了"落成持久标记，避免每次补全/检查都白跑。
+
+        只记 deleted（注销/封禁）与 reset（昵称被平台重置成数字ID）两种确定性状态；
+        限流/网络这类临时失败不写，下次照样重试。
+        """
+        if prof.get("ok"):
+            return {}
+        state = (prof.get("state") or "").strip()
+        if state in ("deleted", "reset"):
+            return {"profile_state": state,
+                    "profile_state_msg": str(prof.get("state_msg") or "")[:120],
+                    "profile_state_at": time.time()}
+        return {}
+
+    @staticmethod
+    def _unique_id_updates(prof: dict) -> dict:
+        """抖音号入库字段：取到才写，并记录来源。
+
+        主页上的「抖音号」有两种：自定义 unique_id（可含字母）或系统分配的
+        short_id（纯数字，如 didiu笛笛 = 60776249）。fetch_profile 已把两者
+        合并进 unique_id 并给出 unique_id_kind，这里原样入库供 UI 区分。
+        """
+        val = (prof.get("unique_id") or "").strip()
+        out: dict = {}
+        # 短ID 与自设号是两个独立字段，分开存：主页上只显示其中一个，
+        # 但账号表要能分别展示（自设号可能被改，短ID 是平台分配的）
+        short = (prof.get("short_id") or "").strip()
+        if short:
+            out["short_id"] = short
+        if not val:
+            return out
+        out["unique_id"] = val
+        out["unique_id_kind"] = prof.get("unique_id_kind") or "custom"
+        return out
 
     @staticmethod
     def _profile_stats(prof: dict) -> dict:
@@ -1818,10 +1938,12 @@ class TaskManager:
                 # 下载中/检查中/手动冷却期：等 30s 再看，绝不在忙碌时拉主页
                 self._auto_check_stop.wait(30)
                 continue
-            accounts = [
+            accounts = self.filter_dead([
                 (uid, acc) for uid, acc in self.library.all_accounts()
                 if not uid.startswith("local:") and not acc.get("local_only")
-            ]
+                # 已注销/被平台重置的号不参与自动检测：拉主页必然失败，
+                # 留着只会每轮空跑一次（想复查就在界面勾选后手动检查）
+            ])
             if not accounts:
                 self._auto_check_stop.wait(60)
                 continue
@@ -1842,6 +1964,12 @@ class TaskManager:
                         f"自动检测[{info.get('nickname') or target_acc.get('nickname', '')}]："
                         f"新作品 {info.get('new_count', 0)} 条，作品总数 {info.get('last_count', target_acc.get('last_count', 0))} 条{incomplete_mark}"
                     )
+                    # 自动下载：检测到新作品就拉详情并立即开始下载（刚拉过主页，
+                    # 30s 缓存内不会重复请求主页）
+                    if self.auto_download and info.get("new_count"):
+                        self._log(f"自动下载：{info.get('nickname') or ''} 有 "
+                                  f"{info['new_count']} 条新作品，开始拉取并下载")
+                        self.download_new_videos(target_sec, auto_start=True)
                 finally:
                     with self._lock:
                         self._checking -= 1

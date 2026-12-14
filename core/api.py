@@ -428,11 +428,19 @@ class DouyinClient:
         """
 
         def _fail(**extra) -> dict:
-            """统一的失败/降级返回：字段齐全，调用方不必判断键是否存在。"""
+            """统一的失败/降级返回：字段齐全，调用方不必判断键是否存在。
+
+            state 区分失败性质，调用方据此决定"稍后重试"还是"这个号已经没了"：
+              ""        临时失败（限流/网络）——可重试
+              "deleted" 账号已注销/封禁（user_deleted、special_state_info）
+              "reset"   昵称被平台重置成数字ID（封禁回收后的残留状态）
+            """
             out = {
                 "ok": False, "aweme_count": None, "unique_id": "", "nickname": "",
+                "unique_id_kind": "", "short_id": "",
                 "follower_count": None, "total_favorited": None,
                 "ip_location": "", "uid": "",
+                "state": "", "state_msg": "",
             }
             out.update(extra)
             return out
@@ -446,8 +454,25 @@ class DouyinClient:
                 return _fail()
             user = data.get("user") or {}
             nickname = (user.get("nickname") or "").strip()
-            # 降级响应：昵称缺失或纯数字串（如 W568486058aa 是随机串，非真昵称）
+            # 注销/封禁信号（实测「小鱼吐泡泡」）：user_deleted=True 且
+            # special_state_info 直接给出「账号已经注销」。这类号重试一万次也没用，
+            # 必须与限流降级区分开，否则补全任务会把它永远留在"待补"里。
+            special = user.get("special_state_info")
+            special = special if isinstance(special, dict) else {}
+            try:
+                special_state = int(special.get("special_state") or 0)
+            except (TypeError, ValueError):
+                special_state = 0
+            if user.get("user_deleted") or special_state:
+                msg = str(special.get("title") or special.get("content") or "账号已注销")
+                logger.info("账号已注销/封禁 %s：%s", sec_user_id[:12], msg)
+                return _fail(state="deleted", state_msg=msg, nickname=nickname)
+            # 降级响应：昵称缺失或纯数字串（如 W568486058aa 是随机串，非真昵称）。
+            # 纯数字昵称 + 资料字段齐全 = 平台把昵称重置成了数字ID（封禁/回收残留），
+            # 与"字段残缺的限流响应"不同，单独标 reset。
             if not nickname or nickname.isdigit():
+                if nickname and len(user) > 20:
+                    return _fail(state="reset", nickname=nickname)
                 return _fail(nickname=nickname)
             # 昵称合理性：与实际昵称差异过大视为账号易主/失效
             if expect_nickname:
@@ -476,10 +501,23 @@ class DouyinClient:
             # IP 属地原样是 "IP属地：安徽"，入库前去掉前缀，只留地区名。
             ip_raw = str(user.get("ip_location") or "").strip()
             ip_clean = re.sub(r"^IP\s*属地\s*[:：]\s*", "", ip_raw).strip()
+            # 抖音号有两种：自定义 unique_id（可含字母）与系统分配的 short_id（纯数字，
+            # "0" 表示无）。主页上只有一个「抖音号」，设了自定义就用自定义，否则显示
+            # 数字短ID。旧实现只读 unique_id，把「didiu笛笛」(short_id=60776249) 这类
+            # 只设了数字短ID 的账号误判成"号主未设置"。
+            unique_id = str(user.get("unique_id") or "").strip()
+            short_id = str(user.get("short_id") or "").strip()
+            if short_id in ("", "0"):
+                short_id = ""
+            display_id = unique_id or short_id
+            id_kind = "custom" if unique_id else ("short" if short_id else "")
             return {
                 "ok": True,
                 "aweme_count": int(user.get("aweme_count") or 0),
-                "unique_id": str(user.get("unique_id") or "").strip(),
+                # unique_id 统一成"主页显示的那个抖音号"；来源见 unique_id_kind
+                "unique_id": display_id,
+                "unique_id_kind": id_kind,
+                "short_id": short_id,
                 "nickname": nickname,
                 # 降级保护：拿不到就给 None，绝不写 0（0 粉丝和"没取到"是两回事）
                 "follower_count": (int(user["follower_count"])

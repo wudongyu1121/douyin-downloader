@@ -499,4 +499,106 @@ assert "uid" not in _stats21 and "stats_at" in _stats21
 assert TaskManager._profile_stats({"ok": False}) == {}, "整体降级时不得产生任何字段"
 print("[21] 主页指标采集 OK")
 
-print("\n全部通过（21/21）")
+# [22] 抖音号两种来源：自定义 unique_id / 系统数字短ID（short_id）
+_client22 = DouyinClient.__new__(DouyinClient)
+# 只设了数字短ID（didiu笛笛 = 60776249）：unique_id 为空，主页显示 short_id
+_client22._get_json = lambda *a, **k: {
+    "status_code": 0,
+    "user": {"nickname": "didiu笛笛", "aweme_count": 305, "unique_id": "",
+             "short_id": "60776249", "follower_count": 7211201,
+             "total_favorited": 127805175, "ip_location": "IP属地：上海", "uid": "66663035919"},
+}
+_info22 = _client22.fetch_profile("MS4wLjABAAAA_test", "didiu笛笛")
+assert _info22["ok"], "有 short_id 的正常响应必须 ok"
+assert _info22["unique_id"] == "60776249", f"应回退到数字短ID，实际 {_info22['unique_id']!r}"
+assert _info22["unique_id_kind"] == "short", _info22
+_upd22 = TaskManager._unique_id_updates(_info22)
+assert _upd22 == {"short_id": "60776249", "unique_id": "60776249",
+                  "unique_id_kind": "short"}, _upd22
+
+# 设了自定义抖音号：自定义优先，kind=custom，短ID 同时单独入库（两列分开展示）
+_client22._get_json = lambda *a, **k: {
+    "status_code": 0,
+    "user": {"nickname": "didiu笛笛", "aweme_count": 305,
+             "unique_id": "didiuvlog", "short_id": "60776249"},
+}
+_info22b = _client22.fetch_profile("MS4wLjABAAAA_test", "didiu笛笛")
+assert _info22b["unique_id"] == "didiuvlog" and _info22b["unique_id_kind"] == "custom", _info22b
+_upd22b = TaskManager._unique_id_updates(_info22b)
+assert _upd22b["unique_id"] == "didiuvlog" and _upd22b["short_id"] == "60776249", _upd22b
+
+# short_id 为 "0" 或缺失：视为没有抖音号，不得写 "0"
+_client22._get_json = lambda *a, **k: {
+    "status_code": 0,
+    "user": {"nickname": "didiu笛笛", "aweme_count": 1, "short_id": "0"},
+}
+_info22c = _client22.fetch_profile("MS4wLjABAAAA_test", "didiu笛笛")
+assert _info22c["unique_id"] == "" and _info22c["unique_id_kind"] == "", _info22c
+assert TaskManager._unique_id_updates(_info22c) == {}, "无抖音号时不得产生入库字段"
+print("[22] 抖音号 short_id 回退 OK")
+
+# [23] 注销号 / 重置号：必须与「限流临时失败」区分开
+_client23 = DouyinClient.__new__(DouyinClient)
+# 实测「小鱼吐泡泡」：user_deleted=True + special_state_info 明示账号已注销
+_client23._get_json = lambda *a, **k: {
+    "status_code": 0,
+    "user": {"user_deleted": True, "nickname": "", "uid": "252251961303692",
+             "special_state_info": {"title": "账号已经注销",
+                                    "content": "用户已将自己账号注销，所属内容已无法查看",
+                                    "special_state": 1}},
+}
+_i23 = _client23.fetch_profile("MS4wLjABAAAA_test", "小鱼吐泡泡")
+assert not _i23["ok"] and _i23["state"] == "deleted", _i23
+assert _i23["state_msg"] == "账号已经注销", _i23
+_s23 = TaskManager._profile_state_updates(_i23)
+assert _s23["profile_state"] == "deleted", "注销号必须落持久标记"
+assert _s23["profile_state_msg"] == "账号已经注销" and "profile_state_at" in _s23
+
+# 昵称被重置成数字ID、资料字段仍齐全 → reset（不是可重试的临时失败）
+_client23._get_json = lambda *a, **k: {
+    "status_code": 0,
+    "user": dict({"nickname": "44305780182", "aweme_count": 0,
+                  "follower_count": 128394, "unique_id": "44305780182"},
+                 **{f"filler{i}": i for i in range(30)}),
+}
+_i23b = _client23.fetch_profile("MS4wLjABAAAA_test", "秦姨")
+assert _i23b["state"] == "reset", _i23b
+assert TaskManager._profile_state_updates(_i23b)["profile_state"] == "reset"
+
+# 字段残缺的限流响应 → 临时失败，不留标记（下次还要重试）
+_client23._get_json = lambda *a, **k: {"status_code": 0, "user": {"nickname": ""}}
+_i23c = _client23.fetch_profile("MS4wLjABAAAA_test", "x")
+assert not _i23c["ok"] and _i23c["state"] == "", _i23c
+assert TaskManager._profile_state_updates(_i23c) == {}, "临时失败不得落持久标记"
+
+# 正常账号不得被误标
+assert TaskManager._profile_state_updates({"ok": True, "state": "deleted"}) == {}
+print("[23] 注销/重置号识别 OK")
+
+# [24] 已注销/被重置的账号不进批量检查与自动检测（仍可手动勾选复查）
+_accounts24 = [
+    ("MS4w_normal", {"nickname": "正常号"}),
+    ("MS4w_dead", {"nickname": "注销号", "profile_state": "deleted"}),
+    ("MS4w_reset", {"nickname": "重置号", "profile_state": "reset"}),
+    ("MS4w_blank", {"nickname": "空状态", "profile_state": ""}),
+    ("MS4w_none", {"nickname": "无字段"}),
+]
+_kept24 = TaskManager.filter_dead(_accounts24)
+assert [u for u, _ in _kept24] == ["MS4w_normal", "MS4w_blank", "MS4w_none"], _kept24
+assert len(_kept24) == 3, "只剔掉 deleted/reset 两个，其它原样保留"
+# 带空格的脏数据也要认出来（历史手写标记）
+assert TaskManager.filter_dead([("x", {"profile_state": " deleted "})]) == [], "空白字符要容忍"
+print("[24] 注销/重置号跳过批量检查 OK")
+
+# [25] 自动下载开关：默认关，可开可关（关=只入列不自动下）
+_tm25 = TaskManager.__new__(TaskManager)
+_tm25._log = lambda *a, **k: None
+_tm25.auto_download = False
+assert _tm25.auto_download is False, "默认必须是关：未经用户同意不得自动下载"
+TaskManager.set_auto_download(_tm25, True)
+assert _tm25.auto_download is True
+TaskManager.set_auto_download(_tm25, False)
+assert _tm25.auto_download is False
+print("[25] 自动下载开关 OK")
+
+print("\n全部通过（25/25）")

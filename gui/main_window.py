@@ -83,8 +83,9 @@ class _SortableItem(QTableWidgetItem):
 # 三张表的默认列宽；用户拖动后写入 column_widths.ini，下次启动恢复
 _COLUMN_WIDTHS = {
     "download": [60, 140, 90, 360, 80, 120],
-    # 顺序：选择|昵称|抖音号|作品总数|网端作品|网端图文|网端失效|本地视频|新作品|粉丝|获赞|上次检查
-    "accounts": [50, 175, 100, 80, 95, 70, 70, 70, 65, 75, 85, 105],
+    # 顺序：选择|昵称|抖音号|短数字号|注销重置|作品总数|网端作品|网端图文|
+    #       网端失效|本地视频|新作品|粉丝|获赞|上次检查
+    "accounts": [50, 155, 92, 86, 84, 74, 92, 64, 64, 64, 58, 70, 78, 96],
     # 顺序：下载 | 标题 | 发布时间 | 大小 | 状态 | 本地 | 保存路径
     "library": [60, 320, 130, 90, 90, 80, 340],
 }
@@ -105,9 +106,29 @@ def apply_table_style(table: QTableWidget) -> None:
     table.setStyleSheet(_TABLE_SELECTION_QSS)
 
 
+def _split_ids(acc: dict) -> tuple[str, str]:
+    """把账号记录拆成（自定义抖音号, 数字短ID）。
+
+    主页上的「抖音号」有两种：博主自设的 unique_id（可含字母）与平台分配的
+    short_id（纯数字）。拆分前入库的老数据把短ID 塞在 unique_id 里并标
+    unique_id_kind=short，这里就地还原，保证显示与排序用同一套口径。
+    """
+    kind = (acc.get("unique_id_kind") or "").strip()
+    merged = (acc.get("unique_id") or "").strip()
+    short_id = (acc.get("short_id") or "").strip()
+    if kind == "short" and not short_id:
+        short_id, merged = merged, ""
+    return ("" if kind == "short" else merged), short_id
+
+
 def _column_settings() -> QSettings:
     """列宽配置放在便携数据目录，随程序/数据一起迁移。"""
     return QSettings(str(CONFIG_DIR / "column_widths.ini"), QSettings.IniFormat)
+
+
+def _ui_settings() -> QSettings:
+    """界面开关状态（自动下载等）持久化，重启后保持上次选择。"""
+    return QSettings(str(CONFIG_DIR / "ui_state.ini"), QSettings.IniFormat)
 
 
 # 加列后的旧配置兼容：长度对不上时，按「旧列 → 新列」的位置映射塞回去，
@@ -121,6 +142,8 @@ _LEGACY_COLUMN_MAP: dict[str, dict[int, tuple]] = {
         9: (0, 1, None, 2, 3, 4, 5, 6, 7, 8),
         # 10 列 → 12 列：新增「粉丝」「获赞」在「新作品」后，「上次检查」顺延到末列
         10: (0, 1, 2, 3, 4, 5, 6, 7, 8, None, None, 9),
+        # 12 列 → 14 列：抖音号后插入「短数字号」，其后再插入「注销/平台重置」
+        12: (0, 1, 2, None, None, 3, 4, 5, 6, 7, 8, 9, 10, 11),
     },
 }
 
@@ -278,6 +301,7 @@ class MainWindow(QMainWindow):
         self._transfer_action: str = ""
 
         self._build_ui()
+        self._restore_auto_download()
         self._log("就绪。粘贴抖音链接（支持多条，每行一条）后点击「解析」")
         self._refresh_accounts_table()
         self._refresh_library_table()
@@ -356,6 +380,16 @@ class MainWindow(QMainWindow):
         self.stop_btn.clicked.connect(self.manager.stop)
         for b in (self.start_btn, self.pause_btn, self.resume_btn, self.stop_btn):
             controls.addWidget(b)
+        # 自动下载开关放在下载控制按钮最后：检查发现新作品 → 拉详情 → 直接开始下载
+        self.auto_dl_btn = QPushButton("自动下载：关")
+        self.auto_dl_btn.setCheckable(True)
+        self.auto_dl_btn.setToolTip(
+            "开启后：自动检测或「检查全部/检查勾选」发现新作品时，自动拉取详情、"
+            "加入下载列表并立即开始下载。\n"
+            "已注销/被平台重置的账号不参与检测，需复查请勾选后手动检查。"
+        )
+        self.auto_dl_btn.toggled.connect(self._on_auto_download_toggled)
+        controls.addWidget(self.auto_dl_btn)
         controls.addStretch(1)
         bottom.addLayout(controls)
 
@@ -411,15 +445,16 @@ class MainWindow(QMainWindow):
         search_row = QHBoxLayout()
         search_row.addWidget(QLabel("搜索："))
         self.accounts_search = QLineEdit()
-        self.accounts_search.setPlaceholderText("搜索昵称 / 抖音号 / 作品总数 / 已拉条数 / 网端图文 / 网端失效 / 本地视频 / 新作品 / 粉丝 / 获赞 / 检查时间 / 账号ID…")
+        self.accounts_search.setPlaceholderText("搜索昵称 / 抖音号 / 短数字号 / 注销重置 / 作品总数 / 已拉条数 / 网端图文 / 网端失效 / 本地视频 / 新作品 / 粉丝 / 获赞 / 检查时间 / 账号ID…")
         self.accounts_search.textChanged.connect(self._apply_account_filter)
         search_row.addWidget(self.accounts_search, 1)
         lay.addLayout(search_row)
 
-        self.accounts_table = QTableWidget(0, 12)
+        self.accounts_table = QTableWidget(0, 14)
         self.accounts_table.setHorizontalHeaderLabels([
-            "选择", "昵称", "抖音号", "作品总数", "网端作品", "网端图文",
-            "网端失效", "本地视频", "新作品", "粉丝", "获赞", "上次检查",
+            "选择", "昵称", "抖音号", "短数字号", "注销/平台重置", "作品总数",
+            "网端作品", "网端图文", "网端失效", "本地视频", "新作品", "粉丝",
+            "获赞", "上次检查",
         ])
         self.accounts_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.accounts_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -1134,26 +1169,79 @@ class MainWindow(QMainWindow):
                     f"sec_uid：{sec_uid}"
                 )
             self.accounts_table.setItem(row, 1, nick_item)
-            # 列2 抖音号（unique_id）：可被博主修改，故只作检索/展示，不作主键
-            uid_text = (acc.get("unique_id") or "").strip()
-            uid_item = _SortableItem(uid_text or "未获取")
-            uid_item.setData(Qt.UserRole, uid_text)
-            if not uid_text:
-                uid_item.setForeground(QColor("#999999"))
-                uid_item.setToolTip(
-                    "尚未获取抖音号。点一次「检查账号」会自动补上，"
-                    "或点「补全资料」批量补齐全部账号"
-                )
-            else:
-                uid_item.setToolTip(
-                    f"抖音号：{uid_text}\n可被博主修改，唯一的永久标识仍是 sec_uid：{sec_uid}"
-                )
-            self.accounts_table.setItem(row, 2, uid_item)
+            # 列2 抖音号（自定义 unique_id）/ 列3 短数字号（short_id）
+            # 主页上的「抖音号」其实有两种：博主自设的（可含字母）与平台分配的
+            # 纯数字短ID。设了自设号时主页只显示自设号，短ID 依然存在。旧版把
+            # 两者合并成"主页显示的那个"，导致数字短ID 被误当成"号主未设置"。
             local_ids = set(ownership.get(sec_uid) or [])
             vals = self._account_counts(acc, len(local_ids), local_ids)
             orange = QColor("#FF8C00")
+            state = (acc.get("profile_state") or "").strip()
+            custom_id, short_id = _split_ids(acc)
 
-            # 列3 作品总数：网端 + 失效 + 本地去重（放最前，先看总量再看拆分）
+            uid_item = _SortableItem(custom_id or "未设置")
+            uid_item.setData(Qt.UserRole, custom_id)
+            if not custom_id:
+                uid_item.setForeground(QColor("#999999"))
+                if state in ("deleted", "reset"):
+                    uid_item.setToolTip(
+                        f"该号没有自定义抖音号，且已{'注销' if state == 'deleted' else '被平台重置'}；"
+                        "不需再补全。"
+                    )
+                elif short_id:
+                    uid_item.setToolTip(
+                        f"该号未设自定义抖音号，主页显示的是数字短ID {short_id}（见「短数字号」列）"
+                    )
+                else:
+                    uid_item.setToolTip(
+                        "尚未取到自定义抖音号。点一次「检查账号」会自动补上，"
+                        "或点「补全资料」批量补齐"
+                    )
+            else:
+                uid_item.setToolTip(
+                    f"抖音号：{custom_id}（博主自设，可修改）\n"
+                    f"唯一的永久标识仍是 sec_uid：{sec_uid}"
+                )
+            self.accounts_table.setItem(row, 2, uid_item)
+
+            short_item = _SortableItem(short_id or "-")
+            short_item.setData(Qt.UserRole, short_id)
+            if not short_id:
+                short_item.setForeground(QColor("#999999"))
+                short_item.setToolTip(
+                    "尚未取到短数字号。这是平台分配的纯数字 ID，与自设抖音号并存，"
+                    "点「补全资料」可补齐全部账号"
+                )
+            else:
+                short_item.setToolTip(
+                    f"短数字号：{short_id}（平台分配，不可修改）\n"
+                    f"与自设抖音号互不冲突，为空表示该号未分配"
+                )
+            self.accounts_table.setItem(row, 3, short_item)
+
+            # 列4 注销/平台重置：已确认的号直接打标记，不再进入自动检测与补全
+            state_text = {"deleted": "注销", "reset": "重置"}.get(state, "")
+            state_item = _SortableItem(state_text or "-")
+            state_item.setData(Qt.UserRole, state_text)
+            if state_text:
+                state_item.setForeground(
+                    QColor("#D93026") if state == "deleted" else orange
+                )
+                _msg = (acc.get("profile_state_msg") or "").strip() or (
+                    "账号已注销" if state == "deleted" else "账号已被平台重置（昵称变数字ID、作品清零）")
+                state_item.setToolTip(
+                    f"{_msg}\n已标记：自动检测与「补全资料」会跳过该号。\n"
+                    f"如需强制复查，勾选该行后点「检查勾选」。\n"
+                    f"本地已下载作品仍保留，可正常查看。"
+                )
+            else:
+                state_item.setForeground(QColor("#999999"))
+                state_item.setToolTip(
+                    "正常账号。若网端确认已注销或被平台重置，检查时会自动打上标记"
+                )
+            self.accounts_table.setItem(row, 4, state_item)
+
+            # 列5 作品总数：网端 + 失效 + 本地去重（放最前，先看总量再看拆分）
             total_item = _SortableItem(str(vals["total"]))
             total_item.setData(Qt.UserRole, vals["total"])
             total_item.setToolTip(
@@ -1161,9 +1249,9 @@ class MainWindow(QMainWindow):
                 f"{vals['remote_image'] or 0}）与本地 {vals['local']} 重叠只计一次，"
                 f"再加「本地从未下载过」的失效作品 {vals['stale_only']} 条 = {vals['total']}"
             )
-            self.accounts_table.setItem(row, 3, total_item)
+            self.accounts_table.setItem(row, 5, total_item)
 
-            # 列4 网端作品：「本次实际拉到的条数 / 主页作品总数」
+            # 列6 网端作品：「本次实际拉到的条数 / 主页作品总数」
             # 只显示一个总数看不出漏拉，拼成 60/159 才能一眼发现覆盖率不足。
             fetched_raw = acc.get("last_fetched")
             fetched_n = (int(fetched_raw) if isinstance(fetched_raw, (int, float))
@@ -1197,9 +1285,9 @@ class MainWindow(QMainWindow):
                     f"已拉到 {fetched_n} 条 / 主页作品总数 {vals['remote']} 条"
                     f"（视频 {vals['remote_video']}、图文 {vals['remote_image'] or 0}）"
                 )
-            self.accounts_table.setItem(row, 4, video_item)
+            self.accounts_table.setItem(row, 6, video_item)
 
-            # 列5 网端图文：抖音作品总数里图片集的数量（这类不下载，仅为让统计更准）
+            # 列7 网端图文：抖音作品总数里图片集的数量（这类不下载，仅为让统计更准）
             if vals["remote_image"] is None:
                 # 升级前没统计过：显示"-"，不凭空造 0（否则会误以为这个号没图文）
                 img_item = _SortableItem("-")
@@ -1212,32 +1300,32 @@ class MainWindow(QMainWindow):
                     f"网端作品中有 {vals['remote_image']} 条图文（图片集），不参与下载；"
                     f"与「网端视频」相加 = 网端作品总数 {vals['remote']}"
                 )
-            self.accounts_table.setItem(row, 5, img_item)
+            self.accounts_table.setItem(row, 7, img_item)
 
-            # 列6 网端失效：网端删除/隐藏的作品数，橙色
+            # 列8 网端失效：网端删除/隐藏的作品数，橙色
             stale_item = _SortableItem(str(vals["stale"]))
             stale_item.setData(Qt.UserRole, vals["stale"])
             if vals["stale"]:
                 stale_item.setForeground(orange)
                 stale_item.setToolTip("网端已删除或转为不可见的作品数；本地若留有副本仍可播放")
-            self.accounts_table.setItem(row, 6, stale_item)
+            self.accounts_table.setItem(row, 8, stale_item)
 
-            # 列7 本地视频：本地实际保存数（含网端已删的历史副本）
+            # 列9 本地视频：本地实际保存数（含网端已删的历史副本）
             local_item = _SortableItem(str(vals["local"]))
             local_item.setData(Qt.UserRole, vals["local"])
             local_item.setToolTip(f"本地实际保存的 {vals['local']} 条作品（含网端已删的副本）")
-            self.accounts_table.setItem(row, 7, local_item)
+            self.accounts_table.setItem(row, 9, local_item)
 
-            # 列8 新作品：待下载数，红色
+            # 列10 新作品：待下载数，红色
             new_item = _SortableItem(str(vals["new"]))
             new_item.setData(Qt.UserRole, vals["new"])
             if vals["new"]:
                 new_item.setForeground(Qt.red)
-            self.accounts_table.setItem(row, 8, new_item)
+            self.accounts_table.setItem(row, 10, new_item)
 
-            # 列9 粉丝 / 列10 获赞：主页资料接口随作品数一起返回，用于挑号与看涨跌
-            for col, key, label in ((9, "follower_count", "粉丝"),
-                                    (10, "total_favorited", "获赞")):
+            # 列11 粉丝 / 列12 获赞：主页资料接口随作品数一起返回，用于挑号与看涨跌
+            for col, key, label in ((11, "follower_count", "粉丝"),
+                                    (12, "total_favorited", "获赞")):
                 raw = acc.get(key)
                 num = int(raw) if isinstance(raw, (int, float)) else None
                 item = _SortableItem(self._fmt_count(num) if num is not None else "-")
@@ -1252,14 +1340,14 @@ class MainWindow(QMainWindow):
                     item.setToolTip(f"{label}：{num:,}（主页资料接口返回值）")
                 self.accounts_table.setItem(row, col, item)
 
-            # 列11 上次检查
+            # 列13 上次检查
             last = int(acc.get("last_check_at") or 0)
             last_item = _SortableItem(
                 datetime.datetime.fromtimestamp(last).strftime("%m-%d %H:%M")
                 if last else "未检查"
             )
             last_item.setData(Qt.UserRole, last)  # 时间戳排序；未检查=0 恒排末尾（升序时）
-            self.accounts_table.setItem(row, 11, last_item)
+            self.accounts_table.setItem(row, 13, last_item)
         # 恢复行选中状态（视频库按选中账号加载，重建表格后必须还原）
         self.accounts_table.clearSelection()
         for sec_uid in self._library_sec_uids:
@@ -1317,35 +1405,39 @@ class MainWindow(QMainWindow):
             # 同时要 ID 集合，保证排序口径与显示（含网端失效去重）完全同一套。
             ownership = (
                 self.manager.library.ownership_index()
-                if col in (3, 4, 5, 6, 7, 8) else {}
+                if col in (5, 6, 7, 8, 9, 10) else {}
             )
 
             def key(pair: tuple[str, dict]):
                 uid, acc = pair
                 if col == 1:
                     return (acc.get("nickname") or uid).lower()
-                # 抖音号按文本排序，未获取的排最前（空串）
+                # 抖音号 / 短数字号按文本排序，未取到的排最前（空串）
                 if col == 2:
-                    return (acc.get("unique_id") or "").lower()
+                    return _split_ids(acc)[0].lower()
+                if col == 3:
+                    return _split_ids(acc)[1].lower()
+                if col == 4:
+                    return (acc.get("profile_state") or "").strip()
                 # 六个数量列与显示值同源，都走 _account_counts，避免排序与显示分叉
-                if col in (3, 5, 6, 7, 8):
+                if col in (5, 7, 8, 9, 10):
                     local_ids = set(ownership.get(uid) or [])
                     vals = self._account_counts(acc, len(local_ids), local_ids)
                     # 网端图文未统计时（值为 None）按 0 参与排序，与显示 "-" 一致
-                    val = vals[{3: "total", 5: "remote_image",
-                                6: "stale", 7: "local", 8: "new"}[col]]
+                    val = vals[{5: "total", 7: "remote_image",
+                                8: "stale", 9: "local", 10: "new"}[col]]
                     return 0 if val is None else val
                 # 「已拉/主页」按实际拉到条数排序；没核对过的回落成数据显示的那个数，
                 # 保证排序与肉眼看到的小数一致
-                if col == 4:
+                if col == 6:
                     fetched_raw = acc.get("last_fetched")
                     if isinstance(fetched_raw, (int, float)):
                         return int(fetched_raw)
                     local_ids = set(ownership.get(uid) or [])
                     return self._account_counts(acc, len(local_ids), local_ids)["remote_video"]
                 # 粉丝 / 获赞：没取到按 -1，永远排在 0 粉之后（区分"没取到"与"真的 0"）
-                if col in (9, 10):
-                    raw = acc.get("follower_count" if col == 9 else "total_favorited")
+                if col in (11, 12):
+                    raw = acc.get("follower_count" if col == 11 else "total_favorited")
                     return int(raw) if isinstance(raw, (int, float)) else -1
                 return int(acc.get("last_check_at") or 0)
 
@@ -2776,6 +2868,24 @@ class MainWindow(QMainWindow):
         task_ids = sorted({tid for tid, _ in checked})
         self.manager.start_download(task_ids)
         self._log(f"开始下载 {len(checked)} 条视频（{len(task_ids)} 个任务）")
+
+    def _on_auto_download_toggled(self, on: bool) -> None:
+        """自动下载开关：同步到 manager 并持久化，重启后保持上次选择。"""
+        self.auto_dl_btn.setText("自动下载：开" if on else "自动下载：关")
+        self.manager.set_auto_download(on)
+        _ui_settings().setValue("auto_download", "1" if on else "0")
+        if on:
+            self._log("提示：自动下载已开启，发现新作品会直接开始下载；"
+                      "不想立刻下载时请先关掉开关")
+
+    def _restore_auto_download(self) -> None:
+        """启动时恢复上次的自动下载开关状态（默认关）。"""
+        on = str(_ui_settings().value("auto_download", "0")).strip() in ("1", "true", "True")
+        self.auto_dl_btn.blockSignals(True)
+        self.auto_dl_btn.setChecked(on)
+        self.auto_dl_btn.setText("自动下载：开" if on else "自动下载：关")
+        self.auto_dl_btn.blockSignals(False)
+        self.manager.auto_download = on
 
     def _set_all_checked(self, checked: bool) -> None:
         for row in range(self.table.rowCount()):

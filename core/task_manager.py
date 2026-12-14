@@ -925,6 +925,7 @@ class TaskManager:
 
         profile_count = None
         unique_id = ""
+        prof: dict = {}
         if nickname and not nickname.isdigit():
             # 顺带取抖音号（unique_id）：profile 接口本来就返回，不多发请求。
             prof = client.fetch_profile(sec_uid, nickname)
@@ -984,6 +985,8 @@ class TaskManager:
         # 只在真的取到时才写，避免接口降级把已有抖音号清空。
         if unique_id:
             updates["unique_id"] = unique_id
+        # 粉丝/获赞/IP 属地/数字 uid：与作品数同一次请求顺带带回
+        updates.update(self._profile_stats(prof))
         self.library.update_account(sec_uid, **updates)
         self._emit("accounts_updated", payload=self.library.all_accounts())
 
@@ -1179,6 +1182,18 @@ class TaskManager:
         # 抖音号（unique_id）只在真取到时写，避免接口降级把已有值清空。
         if unique_id:
             updates["unique_id"] = unique_id
+        # 粉丝/获赞/IP 属地/数字 uid：与作品数同一次请求顺带带回。
+        # 同时记「主页作品数变化」——注意只跟上次的 profile 值比，不能拿
+        # 统计口径里的 total（含本地/失效）当基准，否则每次都会误报掉粉掉作品。
+        stats = self._profile_stats(prof)
+        updates.update(stats)
+        if stats and profile_count is not None and old_count > 0:
+            delta = profile_count - old_count
+            if delta:
+                self._log(
+                    f"账号[{nickname}]：主页作品数 {old_count} → {profile_count}"
+                    f"（{'增加' if delta > 0 else '减少'} {abs(delta)} 条）"
+                )
         self.library.update_account(sec_uid, **updates)
         if non_video_marked or recovered:
             # 新标记的图文已从 new_videos 剔除、恢复的私密已补回：立刻同步视频库，
@@ -1229,13 +1244,15 @@ class TaskManager:
             todo = [
                 (uid, acc) for uid, acc in self.library.all_accounts()
                 if not uid.startswith("local:") and not acc.get("local_only")
-                and not (acc.get("unique_id") or "").strip()
+                # 抖音号缺失，或粉丝数从未取过（升级前入库的老账号）都算待补
+                and (not (acc.get("unique_id") or "").strip()
+                     or acc.get("follower_count") is None)
             ]
             if not todo:
-                self._log("全部账号都已有抖音号，无需补全")
+                self._log("全部账号的抖音号与主页数据都已齐全，无需补全")
                 self._emit("unique_id_backfill_done", message="无需补全")
                 return
-            self._log(f"开始补全抖音号：{len(todo)} 个账号待补…")
+            self._log(f"开始补全账号资料（抖音号/粉丝/获赞/IP属地）：{len(todo)} 个账号待补…")
             random.shuffle(todo)  # 不按固定顺序访问，降低遍历特征
             ok = empty = fail = 0
             client = DouyinClient()
@@ -1244,25 +1261,32 @@ class TaskManager:
                 try:
                     prof = client.fetch_profile(sec_uid, nickname)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("补全抖音号失败 %s: %s", sec_uid[:12], exc)
+                    logger.warning("补全资料失败 %s: %s", sec_uid[:12], exc)
                     prof = {"ok": False}
-                if prof.get("ok") and prof.get("unique_id"):
-                    self.library.update_account(sec_uid, unique_id=prof["unique_id"])
+                if prof.get("ok"):
+                    updates = self._profile_stats(prof)
+                    uid_val = (prof.get("unique_id") or "").strip()
+                    if uid_val:
+                        updates["unique_id"] = uid_val
+                    else:
+                        # 取到了资料但这个号本来就没设抖音号（抖音允许仅用昵称/手机号）
+                        empty += 1
+                    if updates:
+                        self.library.update_account(sec_uid, **updates)
+                        self._emit("accounts_updated", payload=self.library.all_accounts())
                     ok += 1
-                    self._log(f"补全抖音号 {idx + 1}/{len(todo)}：{nickname} -> {prof['unique_id']}")
-                    self._emit("accounts_updated", payload=self.library.all_accounts())
-                elif prof.get("ok"):
-                    # 取到了资料但这个号本来就没设抖音号（抖音允许仅用昵称/手机号）
-                    empty += 1
-                    self._log(f"补全抖音号 {idx + 1}/{len(todo)}：{nickname} 未设置抖音号")
+                    fans = prof.get("follower_count")
+                    fans_txt = f"{fans:,}" if isinstance(fans, int) else "-"
+                    self._log(f"补全资料 {idx + 1}/{len(todo)}：{nickname} -> "
+                              f"抖音号 {uid_val or '未设置'}，粉丝 {fans_txt}")
                 else:
                     fail += 1
-                    self._log(f"补全抖音号 {idx + 1}/{len(todo)}：{nickname} 接口降级，稍后重试")
+                    self._log(f"补全资料 {idx + 1}/{len(todo)}：{nickname} 接口降级，稍后重试")
                 if idx < len(todo) - 1:
                     interactive = time.time() < self._manual_busy_until
                     gap = human.paced_delay(2.5, respect_hours=not interactive)
                     time.sleep(gap)
-            msg = f"补全完成：成功 {ok}，无抖音号 {empty}，失败 {fail}"
+            msg = f"补全完成：成功 {ok}（其中无抖音号 {empty}），失败 {fail}"
             self._log(msg)
             self._emit("unique_id_backfill_done", message=msg)
         finally:
@@ -1336,6 +1360,30 @@ class TaskManager:
             return prev
         return len((self._home_cache.get(sec_uid) or {}).get("videos") or [])
 
+    @staticmethod
+    def _profile_stats(prof: dict) -> dict:
+        """把 fetch_profile 的账号指标转成入库字段；取不到就不给键，绝不覆盖旧值。
+
+        主页资料接口一次返回粉丝/获赞/IP 属地/数字 uid，与作品数同一个请求，
+        所以这几项是"顺带"入库，不额外增加风控压力。
+        注意 None 与 0 的区别：接口降级时 follower_count 是 None（不写），
+        真实 0 粉的账号是 0（照写）。
+        """
+        out: dict = {}
+        for key in ("follower_count", "total_favorited"):
+            val = prof.get(key)
+            if isinstance(val, int) and val >= 0:
+                out[key] = val
+        ip = (prof.get("ip_location") or "").strip()
+        if ip:
+            out["ip_location"] = ip
+        uid = (prof.get("uid") or "").strip()
+        if uid:
+            out["uid"] = uid
+        if out:
+            out["stats_at"] = time.time()
+        return out
+
     def fetch_account_videos(self, sec_uid: str) -> tuple[list[VideoItem], bool]:
         """拉取账号主页视频做网端核对。
 
@@ -1392,6 +1440,9 @@ class TaskManager:
             self._fetch_cooldown[sec_uid] = now + self._fetch_cooldown_sec
             return [], False
         items = list(result.videos)
+        # 本次实际拉到的去重条数：账号表用它和主页作品总数拼成「已拉/主页」，
+        # 覆盖度直接摆在台面上，用户不必再猜"为什么 160 只有 60"。
+        fetched_n = len({v.aweme_id for v in items if v.aweme_id})
         # 打开视频库做网端核对时也顺手补全真实发布时间（即便本次拉不全，
         # 已返回作品的时间字段依然可信），让「发布时间」列尽快显示正确值。
         if self.library.backfill_download_create_times(
@@ -1423,6 +1474,9 @@ class TaskManager:
                             "按拉到底处理，保留本地缓存",
                             sec_uid[:12], len(items), prev)
                 self._fetch_cooldown.pop(sec_uid, None)
+                # 覆盖率照实记录：这就是"主页 160、只拉到 60"里的那个 60，
+                # 写进账号库，用户一眼能看到差多少，而不是只看到总数 160。
+                self._note_fetch_coverage(sec_uid, fetched_n)
                 return items, False
             # 拉不全 = 网端不可信：冷却，且不覆盖完整缓存
             self._fetch_cooldown[sec_uid] = now + self._fetch_cooldown_sec
@@ -1432,7 +1486,26 @@ class TaskManager:
         self._video_cache[sec_uid] = (now, items, True)
         self._store_home_cache(sec_uid, result)
         self._fetch_cooldown.pop(sec_uid, None)
+        self._note_fetch_coverage(sec_uid, fetched_n)
         return items, True
+
+    def _note_fetch_coverage(self, sec_uid: str, fetched: int) -> None:
+        """记录「网端核对这次实际拉到多少条」，供账号表显示「已拉/主页」。
+
+        只在值变化时落盘并刷新表格，避免每次开视频库都重写 40MB 的 library.json。
+        拉取失败/降级（严重失衡）的路径不调这里——那些条数是假数据，
+        写进去会让覆盖率显示成"只有 14 条"，比不显示更误导。
+        """
+        try:
+            acc = self.library.get_account(sec_uid) or {}
+            if int(acc.get("last_fetched") or -1) == int(fetched):
+                return
+            self.library.update_account(
+                sec_uid, last_fetched=int(fetched), last_fetched_at=time.time(),
+            )
+            self._emit("accounts_updated", payload=self.library.all_accounts())
+        except Exception:  # noqa: BLE001
+            logger.warning("记录网端覆盖率失败 %s", sec_uid[:12], exc_info=True)
 
     # ---------- 视频库：主页列表持久化缓存（秒开渲染 + 后台异步刷新） ----------
 

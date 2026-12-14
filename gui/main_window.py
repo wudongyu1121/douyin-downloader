@@ -83,8 +83,8 @@ class _SortableItem(QTableWidgetItem):
 # 三张表的默认列宽；用户拖动后写入 column_widths.ini，下次启动恢复
 _COLUMN_WIDTHS = {
     "download": [60, 140, 90, 360, 80, 120],
-    # 顺序：选择 | 昵称 | 抖音号 | 作品总数 | 网端视频 | 网端图文 | 网端失效 | 本地视频 | 新作品 | 上次检查
-    "accounts": [50, 190, 110, 90, 85, 85, 85, 85, 80, 130],
+    # 顺序：选择|昵称|抖音号|作品总数|网端作品|网端图文|网端失效|本地视频|新作品|粉丝|获赞|上次检查
+    "accounts": [50, 175, 100, 80, 95, 70, 70, 70, 65, 75, 85, 105],
     # 顺序：下载 | 标题 | 发布时间 | 大小 | 状态 | 本地 | 保存路径
     "library": [60, 320, 130, 90, 90, 80, 340],
 }
@@ -117,7 +117,11 @@ _LEGACY_COLUMN_MAP: dict[str, dict[int, tuple]] = {
     # 视频库 6 列（下载|标题|发布时间|大小|状态|保存路径）→ 7 列，新增「本地」在状态后
     "library": {6: (0, 1, 2, 3, 4, None, 5)},
     # 账号库 9 列 → 10 列，新增「抖音号」在昵称后
-    "accounts": {9: (0, 1, None, 2, 3, 4, 5, 6, 7, 8)},
+    "accounts": {
+        9: (0, 1, None, 2, 3, 4, 5, 6, 7, 8),
+        # 10 列 → 12 列：新增「粉丝」「获赞」在「新作品」后，「上次检查」顺延到末列
+        10: (0, 1, 2, 3, 4, 5, 6, 7, 8, None, None, 9),
+    },
 }
 
 
@@ -407,15 +411,15 @@ class MainWindow(QMainWindow):
         search_row = QHBoxLayout()
         search_row.addWidget(QLabel("搜索："))
         self.accounts_search = QLineEdit()
-        self.accounts_search.setPlaceholderText("搜索昵称 / 抖音号 / 作品总数 / 网端视频 / 网端图文 / 网端失效 / 本地视频 / 新作品 / 检查时间 / 账号ID…")
+        self.accounts_search.setPlaceholderText("搜索昵称 / 抖音号 / 作品总数 / 已拉条数 / 网端图文 / 网端失效 / 本地视频 / 新作品 / 粉丝 / 获赞 / 检查时间 / 账号ID…")
         self.accounts_search.textChanged.connect(self._apply_account_filter)
         search_row.addWidget(self.accounts_search, 1)
         lay.addLayout(search_row)
 
-        self.accounts_table = QTableWidget(0, 10)
+        self.accounts_table = QTableWidget(0, 12)
         self.accounts_table.setHorizontalHeaderLabels([
-            "选择", "昵称", "抖音号", "作品总数", "网端视频", "网端图文",
-            "网端失效", "本地视频", "新作品", "上次检查",
+            "选择", "昵称", "抖音号", "作品总数", "网端作品", "网端图文",
+            "网端失效", "本地视频", "新作品", "粉丝", "获赞", "上次检查",
         ])
         self.accounts_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.accounts_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -439,7 +443,7 @@ class MainWindow(QMainWindow):
         self.fav_btn = QPushButton("收藏当前账号")
         self.check_accounts_btn = QPushButton("检查全部")
         check_checked_btn = QPushButton("检查勾选")
-        backfill_uid_btn = QPushButton("补全抖音号")
+        backfill_uid_btn = QPushButton("补全资料")
         self.dl_new_btn = QPushButton("下载新作品")
         self.del_account_btn = QPushButton("删除账号")
         check_all_acc_btn = QPushButton("勾选全部")
@@ -448,8 +452,8 @@ class MainWindow(QMainWindow):
         self.check_accounts_btn.clicked.connect(self.manager.check_all_accounts)
         check_checked_btn.clicked.connect(self._check_checked_accounts)
         backfill_uid_btn.setToolTip(
-            "为还没有抖音号的账号补全 unique_id。\n"
-            "每个账号只发 1 次轻量资料请求（不拉主页），已完成/已获取的会自动跳过，可随时中断再点。"
+            "补全账号资料：抖音号、粉丝、获赞、IP 属地。\n"
+            "每个账号只发 1 次轻量资料请求（不拉主页），已齐全的会自动跳过，可随时中断再点。"
         )
         backfill_uid_btn.clicked.connect(self.manager.backfill_unique_ids)
         self.dl_new_btn.clicked.connect(self._download_selected_new)
@@ -1138,7 +1142,7 @@ class MainWindow(QMainWindow):
                 uid_item.setForeground(QColor("#999999"))
                 uid_item.setToolTip(
                     "尚未获取抖音号。点一次「检查账号」会自动补上，"
-                    "或点「补全抖音号」批量补齐全部账号"
+                    "或点「补全资料」批量补齐全部账号"
                 )
             else:
                 uid_item.setToolTip(
@@ -1159,17 +1163,39 @@ class MainWindow(QMainWindow):
             )
             self.accounts_table.setItem(row, 3, total_item)
 
-            # 列4 网端视频：网端当前真实视频数（网端作品 − 图文）
-            video_item = _SortableItem(str(vals["remote_video"]))
-            video_item.setData(Qt.UserRole, vals["remote_video"])
+            # 列4 网端作品：「本次实际拉到的条数 / 主页作品总数」
+            # 只显示一个总数看不出漏拉，拼成 60/159 才能一眼发现覆盖率不足。
+            fetched_raw = acc.get("last_fetched")
+            fetched_n = (int(fetched_raw) if isinstance(fetched_raw, (int, float))
+                         else None)
+            cov_text = (f"{fetched_n}/{vals['remote']}" if fetched_n is not None
+                        else str(vals["remote_video"]))
+            video_item = _SortableItem(cov_text)
+            video_item.setData(
+                Qt.UserRole,
+                fetched_n if fetched_n is not None else vals["remote_video"],
+            )
+            cover_short = (fetched_n is not None and vals["remote"] >= 20
+                           and fetched_n < vals["remote"] * 0.95)
+            if cover_short:
+                video_item.setForeground(orange)
             if float(acc.get("remote_empty_at") or 0) > 0:
                 video_item.setToolTip("网端已确认无公开作品（删除/私密），本地副本见「本地视频」列")
-            elif acc.get("last_incomplete"):
-                video_item.setToolTip("本次接口未拉完（限流/登录态异常），显示的是已知下限，可稍后重新检查")
+            elif fetched_n is None:
+                video_item.setToolTip(
+                    "尚未做过网端核对，这里显示的是已知作品数。\n"
+                    "点开该账号的视频库会拉一次主页，之后显示「已拉到 / 主页总数」"
+                )
+            elif cover_short:
+                video_item.setToolTip(
+                    f"本次核对只拉到 {fetched_n} 条，主页作品总数为 {vals['remote']} 条。\n"
+                    f"差额 {vals['remote'] - fetched_n} 条多为不可见作品或平台限流，"
+                    "可稍后重新核对；橙色即表示覆盖不足"
+                )
             else:
                 video_item.setToolTip(
-                    f"网端当前共有 {vals['remote']} 条作品，其中图文 {vals['remote_image'] or 0} 条，"
-                    f"视频 {vals['remote_video']} 条"
+                    f"已拉到 {fetched_n} 条 / 主页作品总数 {vals['remote']} 条"
+                    f"（视频 {vals['remote_video']}、图文 {vals['remote_image'] or 0}）"
                 )
             self.accounts_table.setItem(row, 4, video_item)
 
@@ -1209,14 +1235,31 @@ class MainWindow(QMainWindow):
                 new_item.setForeground(Qt.red)
             self.accounts_table.setItem(row, 8, new_item)
 
-            # 列9 上次检查
+            # 列9 粉丝 / 列10 获赞：主页资料接口随作品数一起返回，用于挑号与看涨跌
+            for col, key, label in ((9, "follower_count", "粉丝"),
+                                    (10, "total_favorited", "获赞")):
+                raw = acc.get(key)
+                num = int(raw) if isinstance(raw, (int, float)) else None
+                item = _SortableItem(self._fmt_count(num) if num is not None else "-")
+                item.setData(Qt.UserRole, num if num is not None else -1)
+                if num is None:
+                    item.setForeground(QColor("#999999"))
+                    item.setToolTip(
+                        f"尚未取到{label}数。对该账号点一次「检查账号」，"
+                        "或点「补全资料」批量补齐（每个账号 1 次轻量请求）"
+                    )
+                else:
+                    item.setToolTip(f"{label}：{num:,}（主页资料接口返回值）")
+                self.accounts_table.setItem(row, col, item)
+
+            # 列11 上次检查
             last = int(acc.get("last_check_at") or 0)
             last_item = _SortableItem(
                 datetime.datetime.fromtimestamp(last).strftime("%m-%d %H:%M")
                 if last else "未检查"
             )
             last_item.setData(Qt.UserRole, last)  # 时间戳排序；未检查=0 恒排末尾（升序时）
-            self.accounts_table.setItem(row, 9, last_item)
+            self.accounts_table.setItem(row, 11, last_item)
         # 恢复行选中状态（视频库按选中账号加载，重建表格后必须还原）
         self.accounts_table.clearSelection()
         for sec_uid in self._library_sec_uids:
@@ -1285,13 +1328,25 @@ class MainWindow(QMainWindow):
                 if col == 2:
                     return (acc.get("unique_id") or "").lower()
                 # 六个数量列与显示值同源，都走 _account_counts，避免排序与显示分叉
-                if col in (3, 4, 5, 6, 7, 8):
+                if col in (3, 5, 6, 7, 8):
                     local_ids = set(ownership.get(uid) or [])
                     vals = self._account_counts(acc, len(local_ids), local_ids)
                     # 网端图文未统计时（值为 None）按 0 参与排序，与显示 "-" 一致
-                    val = vals[{3: "total", 4: "remote_video", 5: "remote_image",
+                    val = vals[{3: "total", 5: "remote_image",
                                 6: "stale", 7: "local", 8: "new"}[col]]
                     return 0 if val is None else val
+                # 「已拉/主页」按实际拉到条数排序；没核对过的回落成数据显示的那个数，
+                # 保证排序与肉眼看到的小数一致
+                if col == 4:
+                    fetched_raw = acc.get("last_fetched")
+                    if isinstance(fetched_raw, (int, float)):
+                        return int(fetched_raw)
+                    local_ids = set(ownership.get(uid) or [])
+                    return self._account_counts(acc, len(local_ids), local_ids)["remote_video"]
+                # 粉丝 / 获赞：没取到按 -1，永远排在 0 粉之后（区分"没取到"与"真的 0"）
+                if col in (9, 10):
+                    raw = acc.get("follower_count" if col == 9 else "total_favorited")
+                    return int(raw) if isinstance(raw, (int, float)) else -1
                 return int(acc.get("last_check_at") or 0)
 
             normal.sort(key=key, reverse=self._account_sort_order == Qt.DescendingOrder)
@@ -1312,6 +1367,10 @@ class MainWindow(QMainWindow):
                 uid = cell.data(Qt.UserRole)
                 if isinstance(uid, str) and uid:
                     parts.append(uid)  # 支持按账号 ID 搜索
+                elif isinstance(uid, (int, float)):
+                    # 数量列的精确值（粉丝 388267 / 获赞 5502965 / 时间戳），
+                    # 显示的是 38.8万，但用户直接敲精确数字也该能搜到
+                    parts.append(str(int(uid)))
             hay = " ".join(parts).lower()
             self.accounts_table.setRowHidden(row, bool(kw) and kw not in hay)
 
@@ -1569,6 +1628,22 @@ class MainWindow(QMainWindow):
 
         # 第二步：后台异步刷新最新主页（不阻塞界面；下载走 CDN 与列表刷新互不影响）
         threading.Thread(target=self._load_library_videos, args=(sec_uids,), daemon=True).start()
+
+    @staticmethod
+    def _fmt_count(n: int | None) -> str:
+        """数量缩写：388267 → 38.8万、5502965 → 550.3万、1.2亿。
+
+        与主页显示同一量级，窄列才放得下；精确值保留在 tooltip 与排序键里。
+        None 返回 "-"（没取到 ≠ 0）。
+        """
+        if n is None:
+            return "-"
+        n = int(n)
+        if n >= 100000000:
+            return f"{n / 100000000:.1f}亿"
+        if n >= 10000:
+            return f"{n / 10000:.1f}万"
+        return str(n)
 
     @staticmethod
     def _account_counts(acc: dict, local_count: int,

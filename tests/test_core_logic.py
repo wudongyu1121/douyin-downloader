@@ -460,4 +460,43 @@ _reloaded = LibraryStore(_libpath)
 assert (_reloaded.get_account("sec_a") or {}).get("unique_id") == "O3O4560"
 print("[20] 抖音号入库 OK")
 
-print("\n全部通过（20/20）")
+# [21] 主页指标：粉丝/获赞/IP属地/数字uid 随同一次资料请求返回
+_client21 = DouyinClient.__new__(DouyinClient)
+_client21._get_json = lambda *a, **k: {
+    "status_code": 0,
+    "user": {"nickname": "0 0", "aweme_count": 159, "unique_id": "QAQsll00",
+             "follower_count": 388267, "total_favorited": 5502965,
+             "ip_location": "IP属地：安徽", "uid": 1084555675569849},
+}
+_info21 = _client21.fetch_profile("MS4wLjABAAAA_test", "0 0")
+assert _info21["ok"], "正常响应必须 ok"
+assert _info21["follower_count"] == 388267 and _info21["total_favorited"] == 5502965
+assert _info21["ip_location"] == "安徽", "IP 属地必须去掉「IP属地：」前缀再入库"
+assert _info21["uid"] == "1084555675569849"
+
+# 降级（作品数缺失）：所有指标一律不采信，不能拿半截响应写库
+_client21._get_json = lambda *a, **k: {"status_code": 0, "user": {"nickname": "0 0"}}
+_bad21 = _client21.fetch_profile("MS4wLjABAAAA_test", "0 0")
+assert (not _bad21["ok"] and _bad21["follower_count"] is None
+        and _bad21["ip_location"] == "" and _bad21["uid"] == ""), _bad21
+
+# 0 粉/0 赞是真实值，必须与"没取到(None)"区分开
+_client21._get_json = lambda *a, **k: {
+    "status_code": 0,
+    "user": {"nickname": "0 0", "aweme_count": 1, "unique_id": "",
+             "follower_count": 0, "total_favorited": 0,
+             "ip_location": "", "uid": "1"},
+}
+_zero21 = _client21.fetch_profile("MS4wLjABAAAA_test", "0 0")
+assert _zero21["ok"] and _zero21["follower_count"] == 0, "0 粉不得被当成未取到"
+
+# _profile_stats：None/空串不写（保旧值），0 照写
+_stats21 = TaskManager._profile_stats(
+    {"follower_count": 0, "total_favorited": None, "ip_location": "", "uid": ""})
+assert _stats21.get("follower_count") == 0, "0 粉要入库"
+assert "total_favorited" not in _stats21 and "ip_location" not in _stats21
+assert "uid" not in _stats21 and "stats_at" in _stats21
+assert TaskManager._profile_stats({"ok": False}) == {}, "整体降级时不得产生任何字段"
+print("[21] 主页指标采集 OK")
+
+print("\n全部通过（21/21）")

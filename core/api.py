@@ -420,19 +420,35 @@ class DouyinClient:
           → sec_uid 已易主或失效，该账号的数据不是目标账号的
         - aweme_count 字段缺失 → 降级
         作品被删除后"网端比本地少"是正常现象，绝不能用本地已下载数抬高总数。
+
+        2026-12-14 起一并返回主页上能直接拿到的账号指标（同一个请求，不额外发请求）：
+        follower_count（粉丝）、total_favorited（获赞）、ip_location（IP 属地，
+        已去掉"IP属地："前缀）、uid（数字 ID，sec_uid 之外的第二标识）。
+        这几项在网络降级/易主时不采信，统一给 None/""，调用方据此跳过写入。
         """
+
+        def _fail(**extra) -> dict:
+            """统一的失败/降级返回：字段齐全，调用方不必判断键是否存在。"""
+            out = {
+                "ok": False, "aweme_count": None, "unique_id": "", "nickname": "",
+                "follower_count": None, "total_favorited": None,
+                "ip_location": "", "uid": "",
+            }
+            out.update(extra)
+            return out
+
         try:
             data = self._get_json("/user/profile/other/", {
                 "sec_user_id": sec_user_id,
                 "publish_video_strategy_type": 2,
             })
             if data.get("status_code") != 0:
-                return {"ok": False, "aweme_count": None, "unique_id": "", "nickname": ""}
+                return _fail()
             user = data.get("user") or {}
             nickname = (user.get("nickname") or "").strip()
             # 降级响应：昵称缺失或纯数字串（如 W568486058aa 是随机串，非真昵称）
             if not nickname or nickname.isdigit():
-                return {"ok": False, "aweme_count": None, "unique_id": "", "nickname": nickname}
+                return _fail(nickname=nickname)
             # 昵称合理性：与实际昵称差异过大视为账号易主/失效
             if expect_nickname:
                 expect = (expect_nickname or "").strip()
@@ -451,21 +467,31 @@ class DouyinClient:
                         "作品总数读取：昵称不符（库=%r 网=%r），判定账号易主/失效 %s",
                         expect, nickname, sec_user_id[:12],
                     )
-                    return {"ok": False, "aweme_count": None, "unique_id": "", "nickname": nickname}
+                    return _fail(nickname=nickname)
                 if placeholder and expect != nickname:
                     logger.info("作品总数读取：库中昵称是占位名 %r，网端为 %r，按同一账号处理",
                                 expect, nickname)
             if "aweme_count" not in user:
-                return {"ok": False, "aweme_count": None, "unique_id": "", "nickname": nickname}
+                return _fail(nickname=nickname)
+            # IP 属地原样是 "IP属地：安徽"，入库前去掉前缀，只留地区名。
+            ip_raw = str(user.get("ip_location") or "").strip()
+            ip_clean = re.sub(r"^IP\s*属地\s*[:：]\s*", "", ip_raw).strip()
             return {
                 "ok": True,
                 "aweme_count": int(user.get("aweme_count") or 0),
                 "unique_id": str(user.get("unique_id") or "").strip(),
                 "nickname": nickname,
+                # 降级保护：拿不到就给 None，绝不写 0（0 粉丝和"没取到"是两回事）
+                "follower_count": (int(user["follower_count"])
+                                   if user.get("follower_count") is not None else None),
+                "total_favorited": (int(user["total_favorited"])
+                                    if user.get("total_favorited") is not None else None),
+                "ip_location": ip_clean,
+                "uid": str(user.get("uid") or "").strip(),
             }
         except Exception as exc:  # noqa: BLE001
             logger.warning("读取账号资料失败 %s: %s", sec_user_id[:12], exc)
-            return {"ok": False, "aweme_count": None, "unique_id": "", "nickname": ""}
+            return _fail()
 
     def fetch_profile_count(self, sec_user_id: str, expect_nickname: str = "") -> int | None:
         """读取账号当前真实作品总数（aweme_count）；降级/失败/易主返回 None。

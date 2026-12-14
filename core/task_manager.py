@@ -1379,7 +1379,14 @@ class TaskManager:
                 return [], False
             return cached, True
         try:
-            result = self._home_fetch(sec_uid, probe_size=False)
+            # 传入网端作品总数：够数即停（省请求），不够时也不会被
+            # "平均每页条数低"误判成翻到底——稀疏账号每页只给 9 条，
+            # 160 条要翻 18 页，旧判据第 10 页就停了（实测「0 0」只拉到 60 条）。
+            result = self._home_fetch(
+                sec_uid, probe_size=False,
+                expected_total=self._known_count(sec_uid),
+                time_budget=240,
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("网端核对失败 %s: %s，冷却 %.0fs", sec_uid[:12], exc, self._fetch_cooldown_sec)
             self._fetch_cooldown[sec_uid] = now + self._fetch_cooldown_sec

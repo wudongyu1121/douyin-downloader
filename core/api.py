@@ -478,7 +478,8 @@ class DouyinClient:
     def fetch_home(self, sec_user_id: str, max_cursor: int = 0, limit: int | None = None,
                    probe_size: bool = True, stop_on_seen: set[str] | None = None,
                    max_pages: int = 0, want_ids: set[str] | None = None,
-                   empty_stop: int = 0, time_budget: float = 0.0) -> ParseResult:
+                   empty_stop: int = 0, time_budget: float = 0.0,
+                   expected_total: int = 0) -> ParseResult:
         """获取用户主页全部作品（分页拉取）。
 
         抖音在风控/登录态失效时会返回三种"假成功"响应：
@@ -510,6 +511,10 @@ class DouyinClient:
         ``time_budget``：单次拉取的墙钟上限（秒），0 表示不限制。给风控兜底——
         实测过同一账号被空页一路带到 2022 年、连发 250+ 次 /aweme/post/，
         页数上限按条数算不出来，只有时间能兜住。
+
+        ``expected_total``：网端作品总数（profile 的 aweme_count 或账号库上次值）。
+        给了就按"取满即停"走：去重后条数达到该值就不再往下翻。它同时是空尾判定的
+        依据——条数明显不足时不会被"平均每页条数低"误判成翻到底（见下方空尾判定）。
         """
         count = 18
         started_at = time.time()
@@ -531,6 +536,11 @@ class DouyinClient:
         # 只在连续空页过多时用较高上限兜底，避免无限翻页。
         max_soft_empty_pages = 60
         soft_empty_streak = 0
+        # 稀疏账号判定用的两个计数（2026-12-14 新增，见下方空尾判定）。
+        # pages_with_data：真正返回作品的页数；empty_streak：连续无作品页数
+        # （合法空页与重试后的降级空响应都算）。
+        pages_with_data = 0
+        empty_streak = 0
         cur_cursor = max_cursor
         pages_fetched = 0
 
@@ -548,19 +558,43 @@ class DouyinClient:
                 # 页与页之间也要走人类节奏。原来只有进入本函数前节流一次，
                 # 内部仍是 0.5s 一页——实测出现过 1 秒 1 次、连发 88 次的情况。
                 self._page_pacer()
-            # 低产出尾部保护：翻过 10 页后若平均每页不到 7 条（正常的 1/2.5 以下），
-            # 说明已经翻进"只剩空页/零星不可见作品"的区间。实测有账号被空页
-            # 一路带到 2022 年、连发 250+ 次请求。标记未拉完，绝不当成"拉到底"。
-            if pages_fetched >= 10 and len(result.videos) < pages_fetched * 7:
+            # 空尾判定（2026-12-14 修订）。旧口径是"翻过 10 页且平均不足 7 条/页
+            # 就判空尾"，它误伤了"平台每页本来就只给 9 条、中间还夹几页空/降级响应"
+            # 的账号：实测账号「0 0」(aweme_count=160) 每页 9 条，第 10 页累计 60 条
+            # (60/10=6.0) 即被判"进入空尾"，用户看到的现象就是"网端 160 只拉到 60"。
+            # 真正的空尾特征是**连续多页毫无数据**，而不是平均条数低——稀疏账号的
+            # 有效页产出依然正常（9 条/页），只是夹了空页把平均值拉下去。故改为：
+            # 连续空页 >= 10，或累计条数平均不到 2 条/页（零星残页），才认定翻到底。
+            if pages_fetched >= 10:
+                sparse_tail = (
+                    empty_streak >= 10
+                    or len(found_ids) < pages_fetched * 2
+                )
+                if sparse_tail:
+                    result.incomplete = True
+                    result.has_more = True
+                    # tail_exhausted 与 incomplete 的区别：前者是"平台在这个位置不给
+                    # 数据了"，后者还可能是限流截断。调用方按"本次是否比上次多"再判
+                    # 一次，才不会把已经拉到的账号永远当"未拉完"反复重翻。
+                    result.tail_exhausted = True
+                    logger.warning(
+                        "主页翻到第 %d 页累计 %d 条（有效页 %d、连续空页 %d），"
+                        "判定进入空尾，停止翻页",
+                        pages_fetched, len(result.videos), pages_with_data, empty_streak,
+                    )
+                    break
+            # 极端兜底：有效页极少却一直 has_more，防止被空页带到几年前的远古区间。
+            # 原来的"平均 < 7 条/页"在这里兼任页数上限，改判据后必须单独兜一层。
+            # 48 页 × 正常 18 条/页 = 864 条，覆盖库内最大账号（727 条）；稀疏号
+            # 9 条/页 × 48 = 432 条，也够用，同时不至于为"平台只给前几页"的账号
+            # 空耗上百次请求。
+            if pages_fetched >= 48:
                 result.incomplete = True
                 result.has_more = True
-                # tail_exhausted 与 incomplete 的区别：前者是"平台在这个位置不给
-                # 数据了"，后者还可能是限流截断。调用方按"本次是否比上次多"再判
-                # 一次，才不会把已经拉到的账号永远当"未拉完"反复重翻。
                 result.tail_exhausted = True
                 logger.warning(
-                    "主页翻到第 %d 页仅 %d 条（平均 %.1f 条/页），判定进入空尾，停止翻页",
-                    pages_fetched, len(result.videos), len(result.videos) / pages_fetched,
+                    "主页翻到第 %d 页仍未到底（累计 %d 条），触及页数上限，停止翻页",
+                    pages_fetched, len(result.videos),
                 )
                 break
             cursor_before = cur_cursor
@@ -608,16 +642,29 @@ class DouyinClient:
                     result.has_more = bool(data.get("has_more"))
                 cur_cursor = result.max_cursor
 
+            if aweme_list:
+                # 去重后的真实条数：置顶/重复返回会让 len(videos) 虚高，
+                # 判断"是否取满网端总数"必须按 id 去重。
+                found_ids.update(str((v or {}).get("aweme_id") or "") for v in aweme_list)
+                found_ids.discard("")
+
             result.videos.extend(
                 self._to_video_item(v, probe_size=probe_size) for v in aweme_list if v
             )
 
+            # 取满即停：网端总数已知（profile aweme_count 或账号库上次值）时，
+            # 去重条数达到该值就没必要再往下翻——这类账号 has_more 常年为 1，
+            # 一直翻只会多打几十次请求。
+            if expected_total >= 20 and len(found_ids) >= expected_total:
+                result.has_more = True
+                logger.info(
+                    "主页已取满网端作品总数 %d 条（%d 页，去重后 %d 条），停止翻页",
+                    expected_total, pages_fetched, len(found_ids),
+                )
+                break
+
             # 定向刷新：需要补链的作品都出现了，停止翻页（不再为 3 条直链扫全量）
             if want_ids and aweme_list:
-                found_ids.update(
-                    str((v or {}).get("aweme_id") or "") for v in aweme_list
-                )
-                found_ids.discard("")
                 if want_ids.issubset(found_ids):
                     result.stopped_early = True
                     result.has_more = True
@@ -651,6 +698,8 @@ class DouyinClient:
                 # 本页有数据：空页计数清零，按常规 0.5s 间隔继续翻页
                 empty_retries = 0
                 soft_empty_streak = 0
+                pages_with_data += 1
+                empty_streak = 0
             elif not degraded and not result.has_more:
                 # 完整响应 + 空列表 + has_more=false：接口明确没有更多，正常结束
                 break
@@ -658,6 +707,7 @@ class DouyinClient:
                 # 真降级（无 aweme_list）或空页但游标卡住：退避后重试同一游标。
                 # 只有这一类才计入重试上限，不能把"拉到一半"误判为拉完。
                 empty_retries += 1
+                empty_streak += 1
                 if empty_retries >= max_empty_retries:
                     result.incomplete = True
                     result.has_more = False
@@ -680,6 +730,7 @@ class DouyinClient:
                 # 当成降级，连续 4 页就提前结束，导致主页作品只拉到一部分。
                 soft_empty_streak += 1
                 empty_retries = 0
+                empty_streak += 1
                 result.soft_empty_pages = soft_empty_streak
                 if empty_stop and soft_empty_streak >= empty_stop:
                     # 定向刷新不需要把空页扫到底：没命中的目标交给详情接口，

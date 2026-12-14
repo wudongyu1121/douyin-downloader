@@ -273,6 +273,33 @@ assert not _models.tail_result_accepted(True, 108, 0), "没有上次可比时不
 assert not _models.tail_result_accepted(False, 90, 118), "非空尾（如限流截断）不受影响"
 print("[15] 空尾到底判定 OK")
 
+# [15b] 稀疏账号不得被"平均条数低"误判空尾（2026-12-14 「0 0」实测形态）
+# 真实形态：aweme_count=160，平台每页只给 9 条，中间偶尔夹一页降级/空页。
+# 旧口径在第 10 页（60 条 / 10 页 = 6.0 < 7）就停，用户看到"160 只拉到 60"。
+_c11, _st11 = _fake_pages([9] * 18)
+_r11 = _c11.fetch_home("sec")
+assert _st11["i"] == 18, f"9 条/页的稀疏账号应翻到底，实际停在第 {_st11['i']} 页"
+assert len(_r11.videos) == 162 and not _r11.tail_exhausted, "稀疏账号拉满不得标空尾"
+
+# 9 条/页 + 每 4 页夹一页空页：连续空页远小于 10，必须继续翻
+_c12, _st12 = _fake_pages([9, 9, 9, 0] * 5 + [9])
+_r12 = _c12.fetch_home("sec")
+assert _st12["i"] == 21, f"夹杂空页不得提前停，实际停在第 {_st12['i']} 页"
+assert len(_r12.videos) == 9 * 16, "有数据的页一条都不能丢"
+
+# 取满 expected_total 即停：has_more 常年为 1 的账号不必翻到底
+_c13, _st13 = _fake_pages([9] * 40)
+_r13 = _c13.fetch_home("sec", expected_total=160)
+assert _st13["i"] == 18, f"取满 160 条应停在第 18 页，实际 {_st13['i']} 页"
+assert len(_r13.videos) >= 160 and not _r13.incomplete, "取满后按完整列表返回"
+
+# 页数硬上限仍然生效：有效页很多但一直 has_more，最多 48 页
+_c14, _st14 = _fake_pages([9] * 100)
+_r14 = _c14.fetch_home("sec")
+assert _st14["i"] == 48, f"应触及 48 页上限，实际 {_st14['i']} 页"
+assert _r14.incomplete and _r14.tail_exhausted, "触上限应按空尾处理"
+print("[15b] 稀疏账号不误判 OK")
+
 # [16] 主页正常返回但目标作品不在前 8 页时，必须按 aweme_id 补走详情接口
 import threading  # noqa: E402
 import core.task_manager as _tm_mod  # noqa: E402

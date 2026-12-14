@@ -2225,6 +2225,11 @@ class MainWindow(QMainWindow):
             for i, data in enumerate(page):
                 for col, item in enumerate(self._library_row_items(data)):
                     item.setData(Qt.UserRole, data)
+                    # 行号另存一份：PySide6 把 dict 当 QVariantMap 存，data() 读回来
+                    # 是**副本**，改它对 _library_view 里的真数据毫无影响（这就是
+                    # 「勾了却没加进下载列表、要再点一次添加」的根因）。行号是 int，
+                    # 读回来还是同一个值，用它回写才能真正落到数据层。
+                    item.setData(Qt.UserRole + 1, start + i)
                     table.setItem(i, col, item)
         finally:
             table.setUpdatesEnabled(True)
@@ -2285,9 +2290,17 @@ class MainWindow(QMainWindow):
         """勾选列变动只回写数据行，不触发重排/重画。"""
         if self._library_rendering or item is None or item.column() != 0:
             return
+        checked = item.checkState() == Qt.Checked
+        # 按行号回写 _library_view 里的原始 dict。
+        # 不能用 item.data(Qt.UserRole)：PySide6 存取 dict 会转成 QVariantMap，
+        # 读回来是副本，写进副本等于没写（勾选框看起来已勾，添加时却读不到）。
+        idx = item.data(Qt.UserRole + 1)
+        if isinstance(idx, int) and 0 <= idx < len(self._library_view):
+            self._library_view[idx]["checked"] = checked
+            return
         data = item.data(Qt.UserRole)
-        if isinstance(data, dict):
-            data["checked"] = item.checkState() == Qt.Checked
+        if isinstance(data, dict):      # 兜底：极老路径没有行号的情况
+            data["checked"] = checked
 
     def _library_row_items(self, data: dict) -> list[QTableWidgetItem]:
         """一条视频数据 -> 7 个单元格；颜色 / 提示只在这里推导。"""

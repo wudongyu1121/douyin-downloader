@@ -380,6 +380,13 @@ _tm2._home_fetch = lambda sec, **kw: _models.ParseResult(
 _v2, _ok2 = _tm2.fetch_account_videos("sec")
 assert not _ok2, "严重失衡（14 vs 169）不得判为可信网端结果"
 assert _tm2._fetch_cooldown.get("sec", 0) > _tm_mod.time.time(), "失衡应触发冷却"
+
+# 缓存命中也要过失衡校验：空列表 + complete=True 不得当成"网端确认无作品"
+_tm2._fetch_cooldown.clear()
+_tm2._video_cache["sec"] = (_tm_mod.time.time(), [], True)
+_v3, _ok3 = _tm2.fetch_account_videos("sec")
+assert not _ok3, "空列表缓存不得判可信（否则 GUI 会把本地作品标失效）"
+assert "sec" not in _tm2._video_cache, "失衡缓存应被丢弃，不能反复命中"
 print("[18] 网端核对失衡保护 OK")
 
 print("\n全部通过（18/18）")

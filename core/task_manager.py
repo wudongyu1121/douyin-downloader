@@ -1272,7 +1272,20 @@ class TaskManager:
         # 只有"翻到底"的完整列表才能当网端核对结果。补直链等定向拉取写入的
         # 部分列表（第 3 项为 False）必须忽略，否则 14 条会被当成账号全部作品。
         if hit and now - hit[0] < 30 and (len(hit) < 3 or hit[2]):
-            return list(hit[1]), True
+            cached = list(hit[1])
+            known = self._known_count(sec_uid)
+            # 缓存命中也要过失衡校验：即便标了 complete，空列表/远少于已知时
+            # 仍可能是被风控假成功写脏的（空列表会给 GUI 判成"网端确认无作品"
+            # 并把本地作品整批标失效）。这条与新鲜拉取路径的兜底口径一致。
+            if known >= 20 and len(cached) < known * 0.6:
+                logger.warning(
+                    "账号 %s 缓存列表 %d 条远少于已知 %d 条，判不可信并丢弃缓存",
+                    sec_uid[:12], len(cached), known,
+                )
+                self._video_cache.pop(sec_uid, None)
+                self._fetch_cooldown[sec_uid] = now + self._fetch_cooldown_sec
+                return [], False
+            return cached, True
         try:
             result = self._home_fetch(sec_uid, probe_size=False)
         except Exception as exc:  # noqa: BLE001

@@ -543,7 +543,7 @@ class LibraryStore:
             if sec_uid in self._data["accounts"]:
                 return False
             self._data["accounts"][sec_uid] = {
-                "nickname": nickname or f"用户_{sec_uid[:8]}",
+                "nickname": nickname or f"用户_{sec_uid[-8:]}",
                 "unique_id": (unique_id or "").strip(),
                 "added_at": time.time(),
                 "last_check_at": 0,
@@ -686,7 +686,7 @@ class LibraryStore:
             acc = self._data["accounts"].get(sec_uid)
             if not acc:
                 return ""
-            nick = (acc.get("nickname") or "").strip() or f"用户_{sec_uid[:8]}"
+            nick = (acc.get("nickname") or "").strip() or f"用户_{sec_uid[-8:]}"
             if counts is None:
                 counts = {}
                 for a in self._data["accounts"].values():

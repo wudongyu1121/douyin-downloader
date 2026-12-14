@@ -115,7 +115,7 @@ class ParseResult:
     @property
     def group_name(self) -> str:
         if self.item_type == ItemType.HOME_POSTS:
-            return self.nickname or f"用户_{self.key[:8]}"
+            return self.nickname or f"用户_{self.key[-8:]}"
         if self.item_type == ItemType.MIX:
             return self.description or f"合集_{self.key[:8]}"
         return "单视频"

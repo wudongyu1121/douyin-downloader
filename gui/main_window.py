@@ -1119,7 +1119,7 @@ class MainWindow(QMainWindow):
             check.setData(Qt.UserRole, sec_uid)
             self.accounts_table.setItem(row, 0, check)
             nick = (self.manager.library.display_name(sec_uid, nick_counts)
-                    or f"用户_{sec_uid[:8]}")
+                    or f"用户_{sec_uid[-8:]}")
             nick_item = QTableWidgetItem(nick)
             if nick != (acc.get("nickname") or ""):
                 # 昵称重名（两个不同账号改成同一个名字）：显示名追加目录名区分，
@@ -1345,7 +1345,7 @@ class MainWindow(QMainWindow):
         if not sec_uid:
             return
         acc = self.manager.library.get_account(sec_uid) or {}
-        nickname = acc.get("nickname") or f"用户_{sec_uid[:8]}"
+        nickname = acc.get("nickname") or f"用户_{sec_uid[-8:]}"
         if sec_uid.startswith("local:") or acc.get("local_only"):
             # 「单视频（本地）」不是主页账号，双击直接打开本地单视频文件夹
             if sec_uid == "local:单视频" or nickname == "单视频（本地）":
@@ -1433,7 +1433,7 @@ class MainWindow(QMainWindow):
         names = []
         for sec_uid in checked:
             acc = self.manager.library.get_account(sec_uid) or {}
-            names.append(acc.get("nickname") or f"用户_{sec_uid[:8]}")
+            names.append(acc.get("nickname") or f"用户_{sec_uid[-8:]}")
         ret = QMessageBox.question(
             self, "删除账号",
             f"确定从账号库删除以下 {len(checked)} 个账号吗？\n"
@@ -1528,7 +1528,7 @@ class MainWindow(QMainWindow):
         names = []
         for s in sec_uids:
             acc = self.manager.library.get_account(s) or {}
-            names.append(acc.get("nickname", "") or f"用户_{s[:8]}")
+            names.append(acc.get("nickname", "") or f"用户_{s[-8:]}")
         label = "、".join(names[:3]) + ("…" if len(names) > 3 else "")
 
         # 第一步：本地视频库优先秒开。已下载记录（含路径作者目录归属）是主数据源，
@@ -1739,6 +1739,9 @@ class MainWindow(QMainWindow):
         for idx, sec_uid in enumerate(sec_uids):
             local_videos = self._fallback_library_videos(sec_uid, ownership)
             acc = self.manager.library.get_account(sec_uid) or {}
+            # 日志里显示账号名而不是 sec_uid 前 8 位：所有 sec_uid 都以 MS4wLjAB 开头，
+            # 前缀完全相同、看不出是哪个账号，核对多条时全是重复的同一串字符。
+            disp = (acc.get("nickname") or "").strip() or f"用户_{sec_uid[-8:]}"
             # 网端曾明确确认"账号已无作品"的硬证据（profile=0 且主页完整为空）。
             # 它不依赖本次请求，风控/忙碌时依然可用；但本次网端返回了作品就不会
             # 拿它误标，避免重现 11-25 小敏 109 条被整批标失效的 bug。
@@ -1756,7 +1759,7 @@ class MainWindow(QMainWindow):
                 )
                 continue
             if self.manager.is_library_check_busy():
-                skipped.append(f"{sec_uid[:8]}: 其他任务进行中，暂不联网核对")
+                skipped.append(f"[{disp}]: 其他任务进行中，暂不联网核对")
                 merged.extend(
                     {"sec_uid": sec_uid, "item": v, "on_remote": False,
                      "remote_checked": bool(remote_empty_at),
@@ -1783,17 +1786,17 @@ class MainWindow(QMainWindow):
                         sec_uid[:12], len(remote_videos), len(local_videos),
                     )
                     notes.append(
-                        f"{sec_uid[:8]}: 网端 {len(remote_videos)} 条远少于本地 "
+                        f"[{disp}]: 网端 {len(remote_videos)} 条远少于本地 "
                         f"{len(local_videos)} 条，疑似接口截断，本次不判定失效"
                     )
                 elif not net_ok:
                     # 风控/未拉完/空尾/冷却命中：网端结论不可信，本次不判失效。
-                    notes.append(f"{sec_uid[:8]}: 网端未拉完/空尾/风控，本次不判定失效，按本地记录显示")
+                    notes.append(f"[{disp}]: 网端未拉完/空尾/风控，本次不判定失效，按本地记录显示")
                 elif not remote_videos:
-                    notes.append(f"{sec_uid[:8]}: 网端确认无作品，本地视频标注已失效")
+                    notes.append(f"[{disp}]: 网端确认无作品，本地视频标注已失效")
                 elif len(remote_videos) < len(local_videos):
                     notes.append(
-                        f"{sec_uid[:8]}: 网端 {len(remote_videos)} 条 < 本地 {len(local_videos)} 条，"
+                        f"[{disp}]: 网端 {len(remote_videos)} 条 < 本地 {len(local_videos)} 条，"
                         f"网端没有的标注已失效"
                     )
             except Exception as exc:  # noqa: BLE001
@@ -2131,7 +2134,7 @@ class MainWindow(QMainWindow):
         names = []
         for s in sec_uids:
             acc = self.manager.library.get_account(s) or {}
-            names.append(acc.get("nickname", "") or f"用户_{s[:8]}")
+            names.append(acc.get("nickname", "") or f"用户_{s[-8:]}")
         label = "、".join(names[:3]) + ("…" if len(names) > 3 else "")
         if not sec_uids:
             label = "未选中账号"

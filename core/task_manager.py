@@ -140,6 +140,16 @@ class TaskManager:
     def _log(self, message: str, task_id: str = "") -> None:
         self._emit("log", task_id=task_id, message=message)
 
+    def _acc_label(self, sec_uid: str) -> str:
+        """日志里给账号用的显示名。
+
+        不能用 sec_uid[:8]：所有抖音 sec_uid 都以 MS4wLjAB 开头，前 8 位完全一样，
+        日志里全是同一串字符，等于没标出是哪个账号。
+        """
+        acc = self.library.get_account(sec_uid) or {}
+        name = (acc.get("nickname") or "").strip()
+        return name or f"用户_{sec_uid[-8:]}"
+
     # ---------- 解析 ----------
 
     def parse_links(self, texts: list[str]) -> None:
@@ -183,7 +193,7 @@ class TaskManager:
                 # 账号主页：只把新作品放进下载列表；账号已在库且没有新作品时整批不下。
                 if result.item_type == ItemType.HOME_POSTS and result.key and not result.key.startswith("local:"):
                     sec_uid = result.key
-                    name = result.nickname or f"用户_{sec_uid[:8]}"
+                    name = result.nickname or f"用户_{sec_uid[-8:]}"
                     acc = self.library.get_account(sec_uid)
                     if result.login_required and not result.videos:
                         # 游客态下这类账号作品直接不给（接口回 not_login_module 引导），
@@ -574,7 +584,7 @@ class TaskManager:
                                           max_pages=8, empty_stop=3)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("刷新直链失败 %s: %s", sec_uid[:12], exc)
-                self._log(f"刷新直链失败（{sec_uid[:8]}）：{exc}")
+                self._log(f"刷新直链失败（{self._acc_label(sec_uid)}）：{exc}")
                 if isinstance(exc, DouyinError) and exc.code == "BAD_RESPONSE":
                     self._block_post_api(str(exc))
                 refreshed.extend(self._refresh_urls_by_detail(sec_uid, group, reason="主页接口异常"))
@@ -762,7 +772,8 @@ class TaskManager:
             item.cover_url = item.cover_url or src.cover_url
             out.append(item)
         if out:
-            self._log(f"已用详情接口取回 {len(out)}/{len(group)} 条播放地址（{reason}；{sec_uid[:8]}）")
+            self._log(f"已用详情接口取回 {len(out)}/{len(group)} 条播放地址"
+                      f"（{reason}；{self._acc_label(sec_uid)}）")
         else:
             logger.warning("详情接口也未取到直链 %s（%d 条）", sec_uid[:12], len(group))
         return out
@@ -895,7 +906,7 @@ class TaskManager:
             # 昵称取不到（账号已注销/接口降级）时保留旧名；旧名也空则用占位名。
             # 绝不能用空串覆盖：否则账号表只能靠显示层兜底「用户_MS4wLjAB」，
             # 库里 nickname 为空，后续每次 profile 校验都判降级、永远补不上信息。
-            nickname = old_nick or f"用户_{sec_uid[:8]}"
+            nickname = old_nick or f"用户_{sec_uid[-8:]}"
 
         # 账号不存在就先收藏（解析即收藏），昵称取解析到的真实名。
         if not account:
@@ -1028,7 +1039,7 @@ class TaskManager:
                 "recovered": 0,
                 "skipped_blocked": True,
             }
-        nickname = result.nickname or account.get("nickname", "") or f"用户_{sec_uid[:8]}"
+        nickname = result.nickname or account.get("nickname", "") or f"用户_{sec_uid[-8:]}"
         # 需登录且一条都没拉到 = 等价于"未拉完"：保留历史总数，绝不能把 0 写回去
         incomplete = result.incomplete or (result.login_required and not result.videos)
         # stopped_early：撞见已见作品主动停，不是失败。它拉到的只是"最近一段"，
@@ -1756,7 +1767,7 @@ class TaskManager:
                         self._checking -= 1
                 self._emit("accounts_updated", payload=self.library.all_accounts())
             except DouyinError as exc:
-                acc_name = target_acc.get("nickname") or f"用户_{target_sec[:8]}"
+                acc_name = target_acc.get("nickname") or f"用户_{target_sec[-8:]}"
                 # 记录失败原因并更新检测时间，避免该失败账号每轮都被选中反复重试
                 self.library.update_account(
                     target_sec,
@@ -1767,7 +1778,7 @@ class TaskManager:
                 self._emit("accounts_updated", payload=self.library.all_accounts())
             except Exception as exc:  # noqa: BLE001
                 logger.exception("auto check error")
-                acc_name = target_acc.get("nickname") or f"用户_{target_sec[:8]}"
+                acc_name = target_acc.get("nickname") or f"用户_{target_sec[-8:]}"
                 # 记录失败原因并更新检测时间，避免该失败账号每轮都被选中反复重试
                 self.library.update_account(
                     target_sec,
@@ -1978,7 +1989,7 @@ class TaskManager:
             # 新作品数量以 new_videos 为准：标记时已同步剔除，立刻刷新账号库列。
             self._emit("accounts_updated", payload=self.library.all_accounts())
         if not all_items:
-            name = nickname or f"用户_{sec_uid[:8]}"
+            name = nickname or f"用户_{sec_uid[-8:]}"
             if already:
                 self._recount_new_videos_after_download([])
                 if self.library.get_account(sec_uid):
@@ -1995,7 +2006,7 @@ class TaskManager:
         if filtered:
             self._log(f"已过滤 {filtered} 条图文/无视频直链作品（本地文件与下载记录保留）")
         result = ParseResult(item_type=ItemType.HOME_POSTS, key=sec_uid, max_cursor=0, has_more=False)
-        result.nickname = nickname or f"用户_{sec_uid[:8]}"
+        result.nickname = nickname or f"用户_{sec_uid[-8:]}"
         result.description = result.nickname
         result.videos = all_items
         task = DownloadTask(task_id=uuid.uuid4().hex[:12], parse_result=result, status=TaskStatus.PENDING)
@@ -2034,7 +2045,8 @@ class TaskManager:
         downloadable = [v for v in result.videos if not is_non_video(v)]
         filtered = len(result.videos) - len(downloadable)
         if filtered:
-            self._log(f"账号[{result.nickname or sec_uid[:8]}]：已过滤 {filtered} 条图文/无视频直链作品")
+            self._log(f"账号[{result.nickname or self._acc_label(sec_uid)}]："
+                      f"已过滤 {filtered} 条图文/无视频直链作品")
         # 下载列表只显示新作品：已下载过的、已标记跳过的一律不进来
         fresh = self._new_items_only(downloadable)
         dropped = len(downloadable) - len(fresh)
